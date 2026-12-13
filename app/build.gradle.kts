@@ -12,6 +12,4 @@ dependencies {
  implementation("androidx.camera:camera-view:1.4.1")
  implementation("androidx.camera:camera-video:1.4.1")
  implementation("androidx.activity:activity-ktx:1.9.3")
- implementation("com.google.mediapipe:tasks-genai:0.10.27")
- implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 }
