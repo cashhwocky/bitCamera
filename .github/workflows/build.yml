@@ -36,7 +36,7 @@ jobs:
           files: bitCamera.apk
           make_latest: true
           body: |
-            Full-width video viewfinder, hardware-aware 4K resolution and 30/60 fps targets, saved-stream resolution/FPS verification, and the new Night Lens adaptive icon. Photo layout, zoom, pause/resume and recording timer retained.
+            Reworked 4K session negotiation with automatic recovery, 1080p-or-higher video preview stream, reduced 60 fps preview overhead, encoded frame timing checks, and a white-backed glass lens adaptive icon. Photo layout and recording controls retained.
             Video resolutions depend on the device camera; 0.5× is available only where the active camera supports it.
             The APK is built and signature-verified by CI. Hardware compatibility is not yet verified. Temporary signing key: updating may require reinstalling.
 

@@ -17,6 +17,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.util.Range
+import android.util.Log
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import android.os.Bundle
@@ -30,6 +31,9 @@ import android.widget.*
 import androidx.activity.ComponentActivity
 import androidx.camera.core.*
 import androidx.camera.core.Camera
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.*
 import androidx.camera.view.PreviewView
@@ -99,6 +103,16 @@ class MainActivity : ComponentActivity() {
     private var activeQuality = Quality.FHD
     private var activeFps = Range(30, 30)
     private var videoAspect = 16f / 9f
+    private data class VideoPlan(
+        val quality: Quality,
+        val fps: Range<Int>,
+        val autoFps: Boolean,
+        val implementation: PreviewView.ImplementationMode
+    )
+    private var videoPlans = emptyList<VideoPlan>()
+    private var nextVideoPlan = 0
+    private var activeVideoPlan: VideoPlan? = null
+    private var previousPreviewLit = false
     private var targetRotation = Surface.ROTATION_0
     private var orientationListener: OrientationEventListener? = null
     private var dotAnimation: ValueAnimator? = null
@@ -239,12 +253,12 @@ class MainActivity : ComponentActivity() {
         top.addView(quick, LinearLayout.LayoutParams(dp(48), dp(44)))
         optionControl = label("4:3", 12f, muted).apply {
             background = ripple(Color.TRANSPARENT, 18)
-            setOnClickListener { if (!locked) if (mode == "Video") selectVideoQuality() else choose("Aspect ratio", "ratio", arrayOf("4:3", "16:9")) }
+            setOnClickListener { if (!busy && !activeRecording) { if (mode == "Video") selectVideoQuality() else if (!binding) choose("Aspect ratio", "ratio", arrayOf("4:3", "16:9")) } }
         }
         top.addView(optionControl, LinearLayout.LayoutParams(dp(66), dp(40)))
         fpsControl = label("30 fps", 12f, muted).apply {
             background = ripple(Color.TRANSPARENT, 18)
-            setOnClickListener { if (!locked && mode == "Video") selectVideoFps() }
+            setOnClickListener { if (!busy && !activeRecording && mode == "Video") selectVideoFps() }
         }
         top.addView(fpsControl, LinearLayout.LayoutParams(dp(63), dp(40)))
         top.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
@@ -452,7 +466,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun changeMode(next: String) {
-        if (locked || next == mode) return
+        if (busy || activeRecording || next == mode) return
         mode = next; haptic()
         activeQuality = wantedQuality()
         activeFps = Range(wantedFps(), wantedFps())
@@ -501,63 +515,165 @@ class MainActivity : ComponentActivity() {
         return candidate ?: if (fps == 30) Range(30, 30) else null
     }
 
-    private fun bindVideo(p: ProcessCameraProvider, selection: CameraSelector): Camera {
-        val info = selectedCameraInfo() ?: error("No camera available")
+    private fun previewModeFromPrefs() =
+        if (prefs.getBoolean("compat", true)) PreviewView.ImplementationMode.COMPATIBLE else PreviewView.ImplementationMode.PERFORMANCE
+
+    // Do not reuse an old SurfaceTexture/SurfaceView across incompatible video
+    // sessions. Some ported camera HALs leave the original surface black.
+    private fun replacePreviewSurface(implementation: PreviewView.ImplementationMode) {
+        preview.previewStreamState.removeObservers(this)
+        finder.removeView(preview)
+        preview = PreviewView(this).apply {
+            implementationMode = implementation
+            scaleType = if (mode == "Video") PreviewView.ScaleType.FIT_CENTER else PreviewView.ScaleType.FILL_CENTER
+            setForceDarkAllowed(false)
+        }
+        finder.addView(preview, 0, FrameLayout.LayoutParams(-1, -1))
+        configurePreviewGestures()
+    }
+
+    private fun buildVideoPlans(): List<VideoPlan> {
+        val info = selectedCameraInfo() ?: return emptyList()
         val wanted = wantedQuality()
-        val requestedFps = wantedFps()
+        val wantedRate = wantedFps()
         val supported = availableQualities()
-        val all = listOf(Quality.UHD, Quality.FHD, Quality.HD, Quality.SD)
-        val position = all.indexOf(wanted).coerceAtLeast(0)
-        val options = (all.drop(position) + all.take(position).reversed()).filter { supported.isEmpty() || it in supported }
-        var failure: Exception? = null
-        for (quality in options) {
-            for (fps in listOf(requestedFps, 30).distinct()) {
+        val qualities = listOf(Quality.UHD, Quality.FHD, Quality.HD, Quality.SD)
+        val position = qualities.indexOf(wanted).coerceAtLeast(0)
+        val ordered = (qualities.drop(position) + qualities.take(position).reversed()).filter { supported.isEmpty() || it in supported }
+        val result = mutableListOf<VideoPlan>()
+        val fast = PreviewView.ImplementationMode.PERFORMANCE
+        val compatible = PreviewView.ImplementationMode.COMPATIBLE
+        val ranges = runCatching { info.supportedFrameRateRanges }.getOrDefault(emptySet())
+        for (quality in ordered) {
+            for (fps in listOf(wantedRate, 30).distinct()) {
                 val range = frameRateRange(info, quality, fps) ?: continue
-                val resolution = qualitySize(info, quality)
-                val aspect = resolution?.let { max(it.width, it.height).toFloat() / min(it.width, it.height) } ?: 16f/9f
-                // A strict selector prevents silently claiming 4K when a lower profile is used.
-                val recorder = Recorder.Builder().setQualitySelector(QualitySelector.from(quality)).build()
-                val useCase = VideoCapture.Builder(recorder).setTargetRotation(targetRotation)
-                    .setTargetFrameRate(range).build()
-                val pr = Preview.Builder().setTargetAspectRatio(if (aspect > 1.55f) AspectRatio.RATIO_16_9 else AspectRatio.RATIO_4_3)
-                    .setTargetFrameRate(range).build()
-                pr.setSurfaceProvider(preview.surfaceProvider)
-                try {
-                    val bound = p.bindToLifecycle(this, selection, pr, useCase)
-                    video = useCase
-                    activeQuality = quality
-                    activeFps = range
-                    videoAspect = aspect
-                    finderHost.requestLayout()
-                    if (quality != wanted || fps != requestedFps) {
-                        toast("Camera limited to ${qualityName(quality)} · ${fpsLabel(range)}")
-                    }
-                    return bound
-                } catch (e: Exception) {
-                    failure = e
-                    p.unbindAll()
+                if (fps == 60) {
+                    // SurfaceView minimizes display overhead; the video output alone sets
+                    // the target cadence. A fixed 60 range is preferred when advertised.
+                    result.add(VideoPlan(quality, range, false, fast))
+                    result.add(VideoPlan(quality, range, false, compatible))
+                    val variable = ranges.filter { it.upper == 60 && it.lower < 60 }.maxByOrNull { it.lower }
+                    if (variable != null && variable != range) result.add(VideoPlan(quality, variable, false, fast))
+                } else if (quality == Quality.UHD) {
+                    // A 4K encoder plus preview can fail if both use cases request a
+                    // fixed AE FPS range. First let the native 4K profile negotiate.
+                    result.add(VideoPlan(quality, range, true, compatible))
+                    result.add(VideoPlan(quality, range, true, fast))
+                    result.add(VideoPlan(quality, range, false, compatible))
+                    result.add(VideoPlan(quality, range, false, fast))
+                } else {
+                    result.add(VideoPlan(quality, range, false, previewModeFromPrefs()))
+                    result.add(VideoPlan(quality, range, true, fast))
                 }
             }
         }
-        throw failure ?: IllegalStateException("No supported video recording configuration")
+        return result.distinct()
     }
 
-    private fun bind() {
+    private fun isFullHdPreview(size: Size) = min(size.width, size.height) >= 1080 && max(size.width, size.height) >= 1920
+
+    private fun videoPreviewBuilder(aspect: Float): Preview.Builder {
+        val strategy = if (aspect > 1.55f) AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY
+            else AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
+        val selector = ResolutionSelector.Builder()
+            .setAspectRatioStrategy(strategy)
+            .setResolutionStrategy(ResolutionStrategy(Size(1920, 1080), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER))
+            .setResolutionFilter { sizes, _ ->
+                // Keep a real 1080p-or-higher camera stream; no 720p fallback.
+                sizes.filter { isFullHdPreview(it) }
+            }.build()
+        return Preview.Builder().setResolutionSelector(selector)
+    }
+
+    private fun bindVideo(p: ProcessCameraProvider, selection: CameraSelector): Camera {
+        val info = selectedCameraInfo() ?: error("No camera available")
+        var failure: Exception? = null
+        while (nextVideoPlan < videoPlans.size) {
+            val plan = videoPlans[nextVideoPlan++]
+            val resolution = qualitySize(info, plan.quality)
+            val aspect = resolution?.let { max(it.width, it.height).toFloat() / min(it.width, it.height) } ?: 16f/9f
+            try {
+                showNotice("Opening ${qualityName(plan.quality)}…")
+                replacePreviewSurface(plan.implementation)
+                val recorder = Recorder.Builder()
+                    .setQualitySelector(QualitySelector.from(plan.quality)).build()
+                val videoBuilder = VideoCapture.Builder(recorder).setTargetRotation(targetRotation)
+                if (!plan.autoFps) videoBuilder.setTargetFrameRate(plan.fps)
+                val useCase = videoBuilder.build()
+                // Preview and encoder have independent resolutions. Never ask the
+                // preview to run at UHD or separately lock its frame rate.
+                val pr = videoPreviewBuilder(aspect).build()
+                val surfaceProvider = preview.surfaceProvider
+                pr.setSurfaceProvider { request ->
+                    if (isFullHdPreview(request.resolution)) {
+                        Log.i("BitCameraVideo", "Preview surface ${request.resolution} · ${qualityName(plan.quality)} · ${plan.fps}")
+                        surfaceProvider.onSurfaceRequested(request)
+                    } else {
+                        Log.w("BitCameraVideo", "Rejected sub-1080p preview ${request.resolution}")
+                        request.willNotProvideSurface()
+                    }
+                }
+                Log.i("BitCameraVideo", "Trying ${qualityName(plan.quality)} ${plan.fps}, autoFps=${plan.autoFps}, surface=${plan.implementation}")
+                val bound = p.bindToLifecycle(this, selection, pr, useCase)
+                val actualPreview = pr.resolutionInfo?.resolution
+                if (actualPreview != null && !isFullHdPreview(actualPreview)) error("Preview is below 1080p")
+                video = useCase
+                activeVideoPlan = plan
+                activeQuality = plan.quality
+                activeFps = plan.fps
+                videoAspect = aspect
+                finderHost.requestLayout()
+                return bound
+            } catch (e: Exception) {
+                failure = e
+                Log.w("BitCameraVideo", "Video session rejected", e)
+                p.unbindAll()
+            }
+        }
+        throw failure ?: IllegalStateException("No working video session with a 1080p preview")
+    }
+
+    // Return null if the view has not produced a bitmap yet. Only treat an
+    // almost completely black frame as suspicious after a known-lit view.
+    private fun previewHasLight(): Boolean? {
+        val bmp = runCatching { preview.bitmap }.getOrNull() ?: return null
+        return try {
+            if (bmp.width < 2 || bmp.height < 2) null else {
+                var bright = 0
+                for (x in 1..5) for (y in 1..5) {
+                    val pixel = bmp.getPixel(x * (bmp.width - 1) / 6, y * (bmp.height - 1) / 6)
+                    if (max(Color.red(pixel), max(Color.green(pixel), Color.blue(pixel))) > 12) bright++
+                }
+                bright >= 2
+            }
+        } catch (_: Exception) { null } finally { bmp.recycle() }
+    }
+
+    private fun bind(recovery: Boolean = false) {
         val p = provider ?: return
         val generation = ++bindGeneration
+        if (!recovery && mode == "Video") {
+            previousPreviewLit = if (!binding && preview.previewStreamState.value == PreviewView.StreamState.STREAMING)
+                previewHasLight() == true else false
+            videoPlans = buildVideoPlans()
+            nextVideoPlan = 0
+        }
         finderHost.requestLayout()
         binding = true
         shade.animate().cancel(); shade.alpha = .85f
-        showNotice("Opening camera")
+        showNotice(if (recovery) "Reopening video camera…" else "Opening camera")
         camera?.cameraInfo?.zoomState?.removeObservers(this)
+        preview.previewStreamState.removeObservers(this)
         try {
             camera?.cameraControl?.enableTorch(false)
             p.unbindAll()
             camera = null; capture = null; video = null; torch = false
+            activeVideoPlan = null
             val selected = selector()
             val connected = if (mode == "Video") {
                 bindVideo(p, selected)
             } else {
+                replacePreviewSurface(previewModeFromPrefs())
                 val ratio = if (prefs.getInt("ratio", 0) != 0) AspectRatio.RATIO_16_9 else AspectRatio.RATIO_4_3
                 val pr = Preview.Builder().setTargetAspectRatio(ratio).build()
                 pr.setSurfaceProvider(preview.surfaceProvider)
@@ -586,23 +702,70 @@ class MainActivity : ComponentActivity() {
             flash()
             applyExposure()
             updateTop()
-            showNotice("")
-            preview.previewStreamState.removeObservers(this)
-            preview.previewStreamState.observe(this) { stream ->
-                if (generation == bindGeneration && stream == PreviewView.StreamState.STREAMING) {
-                    shade.animate().alpha(0f).setDuration(240).start()
+
+            fun ready() {
+                if (generation != bindGeneration || !binding) return
+                shade.animate().alpha(0f).setDuration(200).start()
+                binding = false
+                showNotice("")
+                if (mode == "Video" && (activeQuality != wantedQuality() || activeFps.upper != wantedFps())) {
+                    toast("Camera limited to ${qualityName(activeQuality)} · ${fpsLabel(activeFps)}")
+                }
+            }
+            fun retryOrFail() {
+                if (generation != bindGeneration || !binding || activeRecording || isDestroyed || isFinishing) return
+                if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
                     binding = false
+                    return
+                }
+                if (mode == "Video" && nextVideoPlan < videoPlans.size) {
+                    Log.w("BitCameraVideo", "Preview did not become visible; trying next session")
+                    bind(recovery = true)
+                } else {
+                    p.unbindAll(); camera = null; video = null; capture = null
+                    binding = false; shade.alpha = 0f
+                    showNotice(if (mode == "Video") "Video session unavailable. Choose another resolution." else "Camera unavailable")
+                    toast("The camera did not produce a preview")
+                }
+            }
+            var checking = false
+            preview.previewStreamState.observe(this) { stream ->
+                if (generation == bindGeneration && binding && stream == PreviewView.StreamState.STREAMING && !checking) {
+                    checking = true
+                    if (mode != "Video") ready()
+                    else {
+                        // A SurfaceView can report STREAMING before a visible frame.
+                        handler.postDelayed({
+                            if (generation != bindGeneration || !binding) return@postDelayed
+                            if (preview.previewStreamState.value != PreviewView.StreamState.STREAMING) {
+                                checking = false
+                                return@postDelayed
+                            }
+                            if (activeQuality == Quality.UHD && previousPreviewLit && previewHasLight() == false) {
+                                handler.postDelayed({
+                                    if (generation != bindGeneration || !binding) return@postDelayed
+                                    if (previewHasLight() == false) retryOrFail() else ready()
+                                }, 600)
+                            } else ready()
+                        }, if (activeVideoPlan?.implementation == PreviewView.ImplementationMode.PERFORMANCE) 700 else 350)
+                    }
                 }
             }
             handler.postDelayed({
-                if (generation == bindGeneration) {
-                    shade.animate().alpha(0f).setDuration(200).start()
-                    binding = false
+                if (generation == bindGeneration && binding) {
+                    if (mode == "Video") retryOrFail()
+                    else if (preview.previewStreamState.value == PreviewView.StreamState.STREAMING) ready()
+                    else {
+                        // Unlike video, preserve photo capture if the ROM is slow
+                        // to report the preview stream state.
+                        shade.animate().alpha(0f).setDuration(200).start(); binding = false; showNotice("")
+                    }
                 }
-            }, 1500)
+            }, if (mode == "Video") 3800 else 1500)
         } catch(e: Exception) {
             camera = null; video = null; capture = null; binding = false
-            shade.alpha = 0f; showNotice("Camera unavailable"); toast(e.message?.take(110) ?: "Camera error")
+            shade.alpha = 0f; showNotice(if (mode == "Video") "Video unavailable. Choose another resolution." else "Camera unavailable")
+            toast(e.message?.take(110) ?: "Camera error")
         }
     }
 
@@ -928,10 +1091,12 @@ class MainActivity : ComponentActivity() {
                     var count = 0
                     var first = Long.MAX_VALUE
                     var last = Long.MIN_VALUE
+                    val times = mutableListOf<Long>()
                     // Measure encoded sample timestamps, not just the nominal FPS metadata.
                     while (extractor.sampleTime >= 0 && count < 181) {
                         val time = extractor.sampleTime
                         first = min(first, time); last = max(last, time)
+                        times.add(time)
                         count++
                         if (!extractor.advance()) break
                     }
@@ -944,7 +1109,13 @@ class MainActivity : ComponentActivity() {
                         else -> false
                     }
                     val fpsMismatch = measured != null && measured < targetFps * .90
-                    if (resolutionMismatch || fpsMismatch) "Saved $actual (camera limited output)" else "Saved $actual"
+                    val gaps = times.distinct().sorted().zipWithNext { a, b -> b - a }
+                    val cadenceIssues = targetFps == 60 && gaps.size >= 20 && gaps.count { it > 25_000L } > gaps.size * .08
+                    when {
+                        resolutionMismatch || fpsMismatch -> "Saved $actual (camera limited output)"
+                        cadenceIssues -> "Saved $actual (variable frame timing)"
+                        else -> "Saved $actual"
+                    }
                 } finally { extractor.release() }
             }.getOrDefault("Video saved · stream details unavailable")
             handler.post { if (!isDestroyed) toast(description) }
@@ -1198,7 +1369,17 @@ class MainActivity : ComponentActivity() {
         return super.onKeyDown(keyCode,event)
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (::shade.isInitialized && provider != null && !activeRecording && (camera == null || shade.alpha > .7f)) {
+            handler.post { if (!isFinishing && !isDestroyed && !binding && !activeRecording) bind() }
+        }
+    }
+
     override fun onStop() {
+        val wasBinding = binding
+        bindGeneration++
+        if (wasBinding) binding = false
         captureGeneration++; busy = false
         if (::notice.isInitialized) showNotice("")
         recording?.let { if (!recordingStopping) { recordingStopping=true; it.stop() } }
