@@ -36,7 +36,7 @@ jobs:
           files: bitCamera.apk
           make_latest: true
           body: |
-            Redesigned bitCamera: animated capture controls, hardware-aware zoom presets and drag-to-zoom ruler, pinch zoom, focus feedback and video pause/resume.
+            Refined edge-to-edge camera deck, compact quick controls, white shutter, circular lens presets, swipe/drag zoom, and forced-dark opt-out for better custom ROM rendering. Video pause/resume and recording timer retained.
             Video resolutions depend on the device camera; 0.5× is available only where the active camera supports it.
             The APK is built and signature-verified by CI. Hardware compatibility is not yet verified. Temporary signing key: updating may require reinstalling.
 

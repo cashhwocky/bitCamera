@@ -32,15 +32,16 @@ import java.util.concurrent.Executors
 import kotlin.math.*
 
 class MainActivity : ComponentActivity() {
-    private val accent = 0xffa5e5d7.toInt()
+    private val accent = 0xffc4d9ff.toInt()
     private val coral = 0xffff766b.toInt()
-    private val ink = 0xff0c0e10.toInt()
-    private val surface = 0xff1b2023.toInt()
-    private val muted = 0xffa9b2b5.toInt()
+    private val ink = Color.BLACK
+    private val surface = 0xff202124.toInt()
+    private val muted = 0xffc0c4cc.toInt()
     private val prefs by lazy { getSharedPreferences("camera", 0) }
     private val handler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private lateinit var root: LinearLayout
+    private lateinit var finderHost: FinderHost
     private lateinit var finder: FrameLayout
     private lateinit var preview: PreviewView
     private lateinit var notice: TextView
@@ -61,6 +62,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var secondaryControl: TextView
     private lateinit var settingsControl: IconControl
     private lateinit var exposureControl: IconControl
+    private var quickPopup: PopupWindow? = null
     private lateinit var focus: FocusIndicator
     private lateinit var shade: View
     private var provider: ProcessCameraProvider? = null
@@ -105,6 +107,7 @@ class MainActivity : ComponentActivity() {
     private fun label(value: String, size: Float = 14f, color: Int = Color.WHITE) = TextView(this).apply {
         text = value; textSize = size; setTextColor(color); gravity = Gravity.CENTER
         includeFontPadding = false
+        setForceDarkAllowed(false)
     }
     private fun row() = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
     private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -129,8 +132,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.decorView.setForceDarkAllowed(false)
         window.statusBarColor = ink
         window.navigationBarColor = ink
+        window.isNavigationBarContrastEnforced = false
+        window.isStatusBarContrastEnforced = false
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or WindowManager.LayoutParams.FLAG_FULLSCREEN)
         applyBrightness()
         last = prefs.getString("last", null)?.let(Uri::parse)
@@ -171,15 +177,33 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // Keep the actual camera surface at the capture aspect ratio. The surrounding
+    // space is the same pure-black background as the controls, rather than a card.
+    private inner class FinderHost : FrameLayout(this@MainActivity) {
+        override fun onMeasure(widthSpec: Int, heightSpec: Int) {
+            super.onMeasure(widthSpec, heightSpec)
+            val child = getChildAt(0) ?: return
+            val ratio = if (mode == "Video" || prefs.getInt("ratio", 0) == 1) 16f/9f else 4f/3f
+            val w = min(measuredWidth, (measuredHeight / ratio).roundToInt()).coerceAtLeast(0)
+            val h = min(measuredHeight, (w * ratio).roundToInt()).coerceAtLeast(0)
+            child.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY))
+        }
+    }
+
     private fun screen() {
-        root = column().apply { setBackgroundColor(ink); setPadding(dp(12), dp(7), dp(12), dp(6)) }
+        quickPopup?.dismiss()
+        root = column().apply {
+            setBackgroundColor(ink); setForceDarkAllowed(false)
+            setPadding(0, 0, 0, dp(2))
+        }
         setContentView(root)
-        val top = row().apply { gravity = Gravity.CENTER_VERTICAL }
-        root.addView(top, LinearLayout.LayoutParams(-1, dp(52)))
+        val top = row().apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(10), 0, dp(10), 0) }
+        root.addView(top, LinearLayout.LayoutParams(-1, dp(44)))
+        // Flash and timer/sound are now in a compact popover rather than large permanent buttons.
         flashControl = chip("Flash off") { if (!binding && !busy) changeFlash() }
-        optionControl = chip("4:3") { if (!locked) if (mode == "Video") selectVideoQuality() else choose("Aspect ratio", "ratio", arrayOf("4:3", "16:9")) }
         secondaryControl = chip("Timer off") {
             if (!locked) {
+                quickPopup?.dismiss()
                 if (mode == "Video") {
                     prefs.edit().putBoolean("audio", !prefs.getBoolean("audio", true)).apply()
                     updateTop()
@@ -187,17 +211,33 @@ class MainActivity : ComponentActivity() {
                 haptic()
             }
         }
-        settingsControl = IconControl("settings", "Camera settings") { if (!locked) settings() }
-        listOf(flashControl, optionControl, secondaryControl).forEach { view ->
-            top.addView(view, LinearLayout.LayoutParams(0, dp(40), 1f).apply { rightMargin = dp(6) })
+        val quick = IconControl("quick", "Quick camera controls") { showQuickControls(top.getChildAt(0)) }.apply {
+            background = ripple(Color.TRANSPARENT, 22)
         }
-        top.addView(settingsControl, LinearLayout.LayoutParams(dp(44), dp(44)))
+        top.addView(quick, LinearLayout.LayoutParams(dp(48), dp(44)))
+        optionControl = label("4:3", 12f, muted).apply {
+            background = ripple(Color.TRANSPARENT, 18)
+            setOnClickListener { if (!locked) if (mode == "Video") selectVideoQuality() else choose("Aspect ratio", "ratio", arrayOf("4:3", "16:9")) }
+        }
+        top.addView(optionControl, LinearLayout.LayoutParams(dp(66), dp(40)))
+        top.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        exposureControl = IconControl("exposure", "Exposure compensation") { if (!binding) showExposure() }.apply {
+            background = ripple(Color.TRANSPARENT, 22)
+        }
+        top.addView(exposureControl, LinearLayout.LayoutParams(dp(42), dp(44)))
+        settingsControl = IconControl("settings", "Camera settings") { if (!locked) settings() }.apply {
+            background = ripple(Color.TRANSPARENT, 22)
+        }
+        top.addView(settingsControl, LinearLayout.LayoutParams(dp(42), dp(44)))
 
-        finder = FrameLayout(this).apply { background = bg(0xff090b0d.toInt(), 24); clipToOutline = true }
-        root.addView(finder, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(4); bottomMargin = dp(8) })
+        finderHost = FinderHost().apply { setBackgroundColor(ink); setForceDarkAllowed(false) }
+        root.addView(finderHost, LinearLayout.LayoutParams(-1, 0, 1f))
+        finder = FrameLayout(this).apply { setBackgroundColor(ink); setForceDarkAllowed(false) }
+        finderHost.addView(finder, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
         preview = PreviewView(this).apply {
             implementationMode = if (prefs.getBoolean("compat", true)) PreviewView.ImplementationMode.COMPATIBLE else PreviewView.ImplementationMode.PERFORMANCE
-            scaleType = PreviewView.ScaleType.FIT_CENTER
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+            setForceDarkAllowed(false)
         }
         finder.addView(preview, FrameLayout.LayoutParams(-1, -1))
         if (prefs.getBoolean("grid", false)) finder.addView(object : View(this) {
@@ -232,13 +272,14 @@ class MainActivity : ComponentActivity() {
         }
         finder.addView(hud, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(14) })
 
-        exposureControl = IconControl("exposure", "Exposure compensation") { if (!binding) showExposure() }
-        finder.addView(exposureControl, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.BOTTOM or Gravity.END).apply { rightMargin = dp(9); bottomMargin = dp(12) })
-
         zoomStrip = ZoomStrip()
-        finder.addView(zoomStrip, FrameLayout.LayoutParams(dp(174), dp(48), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(12) })
+        // A dedicated compact lens row, separate from the image.
+        val zoomRow = row().apply { gravity = Gravity.CENTER }
+        root.addView(zoomRow, LinearLayout.LayoutParams(-1, dp(44)))
+        zoomRow.addView(zoomStrip, LinearLayout.LayoutParams(dp(164), dp(40)))
         ruler = column().apply {
-            background = bg(0xed171c20.toInt(), 18, 0x30ffffff); setPadding(dp(14), dp(10), dp(14), dp(3)); gravity = Gravity.CENTER
+            background = bg(0xed17191d.toInt(), 16); setPadding(dp(14), dp(8), dp(14), dp(2)); gravity = Gravity.CENTER
+            setForceDarkAllowed(false)
             visibility = View.GONE; alpha = 0f
         }
         zoomReadout = label("1×", 18f, accent).apply { typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) }
@@ -254,34 +295,65 @@ class MainActivity : ComponentActivity() {
         }
         ruler.addView(zoomSlider, LinearLayout.LayoutParams(-1, dp(40)))
         finder.addView(ruler, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
-            leftMargin = dp(16); rightMargin = dp(16); bottomMargin = dp(67)
+            leftMargin = dp(32); rightMargin = dp(32); bottomMargin = dp(10)
         })
         configurePreviewGestures()
 
-        modeRow = row().apply { gravity = Gravity.CENTER; background = bg(surface, 20); setPadding(dp(4), dp(4), dp(4), dp(4)) }
-        root.addView(modeRow, LinearLayout.LayoutParams(-1, dp(46)).apply { leftMargin = dp(32); rightMargin = dp(32); bottomMargin = dp(5) })
-        for (name in listOf("Photo", "Video", "Detail")) {
-            val item = label(name, 15f).apply { setOnClickListener { changeMode(name) } }
-            modeRow.addView(item, LinearLayout.LayoutParams(0, -1, 1f).apply { leftMargin = dp(2); rightMargin = dp(2) })
+        val controls = row().apply { gravity = Gravity.CENTER; setPadding(dp(30), 0, dp(30), 0) }
+        root.addView(controls, LinearLayout.LayoutParams(-1, dp(84)))
+        // The camera switch and gallery share the same optical weight and sit on either side of capture.
+        sideControl = IconControl("switch", "Switch camera") { if (activeRecording) togglePause() else switchCamera() }.apply {
+            background = ripple(0xff17191c.toInt(), 28, 0xff555960.toInt())
         }
-
-        val controls = row().apply { gravity = Gravity.CENTER; setPadding(dp(20), 0, dp(20), 0) }
-        root.addView(controls, LinearLayout.LayoutParams(-1, dp(98)))
-        gallery = FrameLayout(this).apply { background = ripple(surface, 19, 0x35ffffff); clipToOutline = true; contentDescription = "Open last capture"; setOnClickListener { if (!activeRecording) openLast() } }
+        controls.addView(FrameLayout(this).apply { addView(sideControl, FrameLayout.LayoutParams(dp(46), dp(46), Gravity.CENTER)) }, LinearLayout.LayoutParams(0, -1, 1f))
+        shutter = CaptureButton().apply { setOnClickListener { if (mode == "Video") record() else take() } }
+        controls.addView(shutter, LinearLayout.LayoutParams(dp(78), dp(78)))
+        gallery = FrameLayout(this).apply {
+            background = ripple(0xff17191c.toInt(), 28, 0xff555960.toInt()); clipToOutline = true
+            setForceDarkAllowed(false); contentDescription = "Open last capture"; setOnClickListener { if (!activeRecording) openLast() }
+        }
         val galleryIcon = IconControl("gallery", "Open last capture") { if (!activeRecording) openLast() }.apply { background = null }
         gallery.addView(galleryIcon, FrameLayout.LayoutParams(-1, -1))
-        galleryImage = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; visibility = View.GONE }
+        galleryImage = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; visibility = View.GONE; setForceDarkAllowed(false) }
         gallery.addView(galleryImage, FrameLayout.LayoutParams(-1, -1))
-        controls.addView(FrameLayout(this).apply { addView(gallery, FrameLayout.LayoutParams(dp(54), dp(54), Gravity.CENTER)) }, LinearLayout.LayoutParams(0, -1, 1f))
-        shutter = CaptureButton().apply { setOnClickListener { if (mode == "Video") record() else take() } }
-        controls.addView(shutter, LinearLayout.LayoutParams(dp(86), dp(86)))
-        sideControl = IconControl("switch", "Switch camera") { if (activeRecording) togglePause() else switchCamera() }
-        controls.addView(FrameLayout(this).apply { addView(sideControl, FrameLayout.LayoutParams(dp(54), dp(54), Gravity.CENTER)) }, LinearLayout.LayoutParams(0, -1, 1f))
+        controls.addView(FrameLayout(this).apply { addView(gallery, FrameLayout.LayoutParams(dp(46), dp(46), Gravity.CENTER)) }, LinearLayout.LayoutParams(0, -1, 1f))
+
+        modeRow = row().apply { gravity = Gravity.CENTER; setPadding(dp(16), 0, dp(16), 0) }
+        root.addView(modeRow, LinearLayout.LayoutParams(-1, dp(44)))
+        for (name in listOf("Photo", "Video", "Detail")) {
+            val item = label(name, 13f).apply {
+                setPadding(0, dp(3), 0, dp(3))
+                setOnClickListener { changeMode(name) }
+            }
+            modeRow.addView(item, LinearLayout.LayoutParams(dp(86), -1))
+        }
         updateTop()
         updateModes(false)
         updateZoomUi()
         updateCaptureUi()
         updateThumbnail()
+    }
+
+    private fun showQuickControls(anchor: View) {
+        quickPopup?.dismiss()
+        val menu = column().apply {
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            setBackgroundColor(surface); setForceDarkAllowed(false)
+        }
+        listOf(flashControl, secondaryControl).forEach { control ->
+            (control.parent as? android.view.ViewGroup)?.removeView(control)
+            control.background = ripple(Color.TRANSPARENT, 12)
+            control.gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            control.setPadding(dp(15), 0, dp(15), 0)
+            menu.addView(control, LinearLayout.LayoutParams(-1, dp(46)))
+        }
+        val popup = PopupWindow(menu, dp(178), -2, true).apply {
+            setBackgroundDrawable(bg(surface, 16)); elevation = dp(8).toFloat()
+            isOutsideTouchable = true
+        }
+        quickPopup = popup
+        updateTop()
+        popup.showAsDropDown(anchor, 0, 0)
     }
 
     private fun updateTop() {
@@ -299,8 +371,11 @@ class MainActivity : ComponentActivity() {
         for (i in 0 until modeRow.childCount) {
             val item = modeRow.getChildAt(i) as TextView
             val selected = item.text.toString() == mode
-            item.background = if (selected) ripple(accent, 15) else ripple(Color.TRANSPARENT, 15)
-            item.setTextColor(if (selected) ink else muted)
+            item.background = ripple(Color.TRANSPARENT, 14)
+            item.setTextColor(if (selected) accent else muted)
+            val needle = bg(if (selected) accent else Color.TRANSPARENT, 2).apply { setBounds(0, 0, dp(18), dp(3)) }
+            item.setCompoundDrawables(null, null, null, needle)
+            item.compoundDrawablePadding = dp(5)
             item.typeface = Typeface.create(if (selected) "sans-serif-medium" else "sans-serif", Typeface.NORMAL)
             item.isSelected = selected
             item.alpha = if (activeRecording && !selected) .32f else 1f
@@ -340,6 +415,7 @@ class MainActivity : ComponentActivity() {
     private fun bind() {
         val p = provider ?: return
         val generation = ++bindGeneration
+        finderHost.requestLayout()
         binding = true
         shade.animate().cancel(); shade.alpha = .85f
         showNotice("Opening camera")
@@ -530,8 +606,8 @@ class MainActivity : ComponentActivity() {
         private var dragging = false
         private val slop = ViewConfiguration.get(context).scaledTouchSlop
         init {
-            orientation = HORIZONTAL; gravity = Gravity.CENTER; setPadding(dp(4), dp(4), dp(4), dp(4))
-            background = bg(0xe31a2023.toInt(), 20, 0x40ffffff); rebuild()
+            orientation = HORIZONTAL; gravity = Gravity.CENTER; setPadding(0, 0, 0, 0)
+            setForceDarkAllowed(false); rebuild()
         }
         fun rebuild() {
             values = if (minZoom < .98f) {
@@ -540,7 +616,7 @@ class MainActivity : ComponentActivity() {
             values = values.distinctBy { (it*100).roundToInt() }
             removeAllViews()
             values.forEach { z ->
-                val item = label(zoomText(z), 13f).apply {
+                val item = label(zoomText(z), 12f).apply {
                     contentDescription = "Zoom ${zoomText(z)}"
                     setOnClickListener {
                         if (camera != null) {
@@ -549,7 +625,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-                addView(item, LinearLayout.LayoutParams(0, -1, 1f))
+                addView(item, LinearLayout.LayoutParams(dp(42), dp(36)).apply { leftMargin = dp(5); rightMargin = dp(5) })
             }
             refresh()
         }
@@ -560,9 +636,11 @@ class MainActivity : ComponentActivity() {
                 val v = getChildAt(i) as TextView
                 val selected = i == nearest
                 v.text = zoomText(if (selected) current else values[i])
-                v.setTextColor(if (selected) ink else Color.WHITE)
-                v.background = if (selected) ripple(accent, 16) else ripple(Color.TRANSPARENT, 16)
-                v.isSelected = selected
+                v.setTextColor(if (selected) accent else muted)
+                if (v.isSelected != selected || v.background == null) {
+                    v.background = if (selected) ripple(0xff22252c.toInt(), 19, accent) else ripple(Color.TRANSPARENT, 19)
+                    v.isSelected = selected
+                }
             }
         }
         override fun onInterceptTouchEvent(e: MotionEvent): Boolean {
@@ -773,7 +851,7 @@ class MainActivity : ComponentActivity() {
         private var morph = 0f
         private var morphTarget = 0f
         private var animator: ValueAnimator? = null
-        init { isClickable = true; isFocusable = true }
+        init { isClickable = true; isFocusable = true; setForceDarkAllowed(false); setLayerType(View.LAYER_TYPE_SOFTWARE, null) }
         fun setRecording(active: Boolean) {
             val target = if (active) 1f else 0f
             if (morphTarget == target) return
@@ -785,13 +863,13 @@ class MainActivity : ComponentActivity() {
             }
         }
         override fun onDraw(c: Canvas) {
-            val x = width/2f; val y = height/2f; val r = min(x, y) - dp(5)
+            val x = width/2f; val y = height/2f; val r = min(x, y) - dp(4)
             paint.style = Paint.Style.STROKE; paint.strokeWidth = dp(2).toFloat()
-            paint.color = if (mode == "Video") coral else accent
+            paint.color = Color.WHITE
             c.drawCircle(x, y, r, paint)
             paint.style = Paint.Style.FILL
-            paint.color = if (mode == "Video") coral else 0xfff1f8f5.toInt()
-            val half = (r-dp(7)) * (1f-morph) + dp(15)*morph
+            paint.color = if (mode == "Video") coral else Color.WHITE
+            val half = (r-dp(5)) * (1f-morph) + dp(15)*morph
             val corner = half*(1f-morph) + dp(5)*morph
             c.drawRoundRect(RectF(x-half, y-half, x+half, y+half), corner, corner, paint)
         }
@@ -806,11 +884,16 @@ class MainActivity : ComponentActivity() {
 
     private inner class IconControl(var kind: String, description: String, action: () -> Unit) : View(this@MainActivity) {
         private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = 1.9f; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND }
-        init { background = ripple(surface, 18); contentDescription = description; isFocusable = true; setOnClickListener { action() } }
+        init { background = ripple(Color.TRANSPARENT, 23); setForceDarkAllowed(false); setLayerType(View.LAYER_TYPE_SOFTWARE, null); contentDescription = description; isFocusable = true; setOnClickListener { action() } }
         override fun onDraw(c: Canvas) {
             c.save(); c.translate(width/2f, height/2f); c.scale(dp(24)/24f, dp(24)/24f)
             p.style = Paint.Style.STROKE
             when(kind) {
+                "quick" -> {
+                    c.drawRoundRect(RectF(-9f,-6f,6f,6f),2f,2f,p)
+                    c.drawCircle(-1.5f,0f,3f,p)
+                    c.drawLines(floatArrayOf(9f,-1f,12f,2f,12f,2f,15f,-1f),p)
+                }
                 "settings" -> for(i in -1..1) {
                     val v = i*7f; val knob = if(i == 0) 4f else -4f
                     c.drawLine(-10f,v,knob-3,v,p); c.drawLine(knob+3,v,10f,v,p); c.drawCircle(knob,v,2.5f,p)
@@ -841,8 +924,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun settings() {
-        val dialog = Dialog(this, android.R.style.Theme_Material_NoActionBar)
-        val page = column().apply { setBackgroundColor(ink); setPadding(dp(16), dp(12), dp(16), dp(12)) }
+        val dialog = Dialog(this, R.style.BitCameraTheme)
+        val page = column().apply { setBackgroundColor(ink); setForceDarkAllowed(false); setPadding(dp(16), dp(12), dp(16), dp(12)) }
         val bar = row()
         val back = chip("‹") { dialog.dismiss() }.apply { contentDescription = "Back"; textSize = 25f }
         bar.addView(back, LinearLayout.LayoutParams(dp(44), dp(44)))
@@ -901,6 +984,7 @@ class MainActivity : ComponentActivity() {
         dialog.setContentView(page)
         dialog.setOnDismissListener { applyBrightness(); screen(); bind() }
         dialog.show()
+        dialog.window?.decorView?.setForceDarkAllowed(false)
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
@@ -917,7 +1001,7 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
     override fun onDestroy() {
-        orientationListener?.disable(); dotAnimation?.cancel()
+        quickPopup?.dismiss(); orientationListener?.disable(); dotAnimation?.cancel()
         recording?.stop(); handler.removeCallbacksAndMessages(null); provider?.unbindAll(); worker.shutdown()
         super.onDestroy()
     }
