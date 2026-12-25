@@ -34,10 +34,9 @@ import java.util.concurrent.Executor
 import kotlin.math.*
 
 /**
- * Dedicated Camera2 recording path for a fixed 60 FPS request. The preview and
- * direct hardware encoder surface are configured together BEFORE recording starts.
- * MediaRecorder is intentionally bypassed on this path.
- * Both preview and recording use TEMPLATE_RECORD and the same fixed AE range.
+ * One continuously running, full-resolution Camera2 stream at fixed 60fps.
+ * FrameRelay60 feeds the display and the hardware encoder from that one stream.
+ * No camera reconfiguration or second HAL output is added when recording starts.
  */
 internal class Fixed60VideoSession(
     private val context: Context,
@@ -77,7 +76,8 @@ internal class Fixed60VideoSession(
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var previewSurface: Surface? = null
-    private var encoderSurface: Surface? = null
+    private var relay: FrameRelay60? = null
+    private var relaySlowWindows = 0
     private var recorder: Direct60Recorder? = null
     private var outputUri: Uri? = null
     private var outputFd: ParcelFileDescriptor? = null
@@ -116,13 +116,39 @@ internal class Fixed60VideoSession(
     private val surfaceCallback = object : SurfaceHolder.Callback {
         override fun surfaceCreated(holder: SurfaceHolder) {}
         override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-            if (closing || min(width, height) < 1080 || max(width, height) < 1920) return
+            if (closing || width != PREVIEW_SIZE.height || height != PREVIEW_SIZE.width) return
             val surface = holder.surface
             worker.post {
                 if (!closing && !opening && device == null && surface.isValid) {
                     opening = true
-                    previewSurface = surface
-                    worker.postDelayed({ openCamera() }, 180)
+                    val inputSize = if (recordSize.width >= 1920 && recordSize.height >= 1080) recordSize else PREVIEW_SIZE
+                    val bridge = FrameRelay60(surface, width, height, inputSize, recordSize, sensorOrientation, front,
+                        onReady = { cameraInput ->
+                            worker.post {
+                                if (!closing) {
+                                    previewSurface = cameraInput
+                                    worker.postDelayed({ openCamera() }, 180)
+                                }
+                            }
+                        },
+                        onError = { message ->
+                            worker.post {
+                                if (!closing) {
+                                    if (recorder != null) finishRecording(message)
+                                    fail(message)
+                                }
+                            }
+                        },
+                        onEncodedRate = { fps ->
+                            worker.post {
+                                if (recording && !paused && !finishing && SystemClock.elapsedRealtime() - startedAt > 1000) {
+                                    relaySlowWindows = if (fps < 57) relaySlowWindows + 1 else 0
+                                    if (relaySlowWindows >= 2) finishRecording("60 fps relay dropped to ${fps} fps. Partial video saved.")
+                                }
+                            }
+                        })
+                    relay = bridge
+                    bridge.open()
                 }
             }
         }
@@ -138,15 +164,15 @@ internal class Fixed60VideoSession(
             return
         }
         // The actual camera output buffer is Full HD even when the display/view is smaller.
-        view.holder.setFixedSize(PREVIEW_SIZE.width, PREVIEW_SIZE.height)
+        view.holder.setFixedSize(PREVIEW_SIZE.height, PREVIEW_SIZE.width)
         view.holder.addCallback(surfaceCallback)
         worker.postDelayed({
             if (!everReady && !closing) fail("Fixed 60 fps session did not produce a 1080p preview.")
         }, 8000)
         val holder = view.holder
         val frame = holder.surfaceFrame
-        if (holder.surface.isValid && min(frame.width(), frame.height()) >= 1080 &&
-            max(frame.width(), frame.height()) >= 1920) {
+        if (holder.surface.isValid && frame.width() == PREVIEW_SIZE.height &&
+            frame.height() == PREVIEW_SIZE.width) {
             surfaceCallback.surfaceChanged(holder, 0, frame.width(), frame.height())
         }
     }
@@ -172,7 +198,6 @@ internal class Fixed60VideoSession(
                 worker.post { if (recorder != null) finishRecording(warning) }
             }
             recorder = direct
-            encoderSurface = direct.surface
             // Ownership transferred to Direct60Recorder; it finalizes MP4.
             muxer = null
         } finally {
@@ -211,55 +236,33 @@ internal class Fixed60VideoSession(
         } catch (e: Exception) { fail("Fixed 60 fps camera unavailable: ${e.message}") }
     }
 
-    private fun configureSession(cam: CameraDevice, forRecording: Boolean = false) {
-        val live = previewSurface ?: return fail("Full HD preview surface unavailable")
-        val encoder = if (forRecording) encoderSurface ?: return finishRecording("60 fps encoder surface unavailable") else null
+    private fun configureSession(cam: CameraDevice) {
+        val live = previewSurface ?: return fail("Full HD camera input unavailable")
         val generation = ++sessionGeneration
         ready = false
         rateFirst = 0L; rateLast = 0L; rateFrames = 0
         runCatching { session?.stopRepeating() }
-        // A fresh Camera2 session owns the real prepared recorder's surface.
         runCatching { session?.close() }
         session = null
         fun rejected(message: String) {
-            if (closing || generation != sessionGeneration) return
-            if (forRecording) finishRecording(message) else fail(message)
+            if (!closing && generation == sessionGeneration) fail(message)
         }
         try {
-            val outputs = mutableListOf(OutputConfiguration(live))
-            if (encoder != null) outputs.add(OutputConfiguration(encoder))
             val callback = object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(configured: CameraCaptureSession) {
                     if (closing || generation != sessionGeneration) { configured.close(); return }
                     session = configured
                     try {
-                        if (forRecording) {
-                            val mr = recorder ?: error("Recorder no longer available")
-                            mr.start()
-                            captureStarted = true
-                            recording = true
-                            paused = false
-                            slowWindows = 0
-                            startedAt = SystemClock.elapsedRealtime()
-                            lastFrameWallTime = startedAt
-                            activeSince = startedAt
-                            elapsedBeforePause = 0L
-                            submitRepeating(true)
-                            ready = true
-                            main.post { if (!closing) listener.onRecordingStarted() }
-                            worker.post(timer)
-                        } else {
-                            submitRepeating(false)
-                            // Readiness is announced only once a real frame arrives.
-                        }
-                    } catch (e: Exception) { rejected("Fixed 60 fps session start failed: ${e.message}") }
+                        submitRepeating()
+                    } catch (e: Exception) { rejected("Fixed 60 fps preview start failed: ${e.message}") }
                 }
                 override fun onConfigureFailed(failed: CameraCaptureSession) {
                     failed.close()
-                    rejected("Camera rejected the ${if (forRecording) "1080p preview + 60 fps recorder" else "1080p preview"} session")
+                    rejected("Camera rejected the single-stream fixed 60 fps session")
                 }
             }
-            val config = SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outputs, executor, callback)
+            val config = SessionConfiguration(SessionConfiguration.SESSION_REGULAR,
+                listOf(OutputConfiguration(live)), executor, callback)
             val sessionParams = cam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                 set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, LOCKED_FPS)
                 set(CaptureRequest.CONTROL_CAPTURE_INTENT, CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD)
@@ -268,9 +271,7 @@ internal class Fixed60VideoSession(
             config.setSessionParameters(sessionParams)
             cam.createCaptureSession(config)
             worker.postDelayed({
-                if (!closing && generation == sessionGeneration && !ready && !recording) {
-                    rejected("Fixed 60 fps ${if (forRecording) "recording" else "preview"} session timed out")
-                }
+                if (!closing && generation == sessionGeneration && !ready) rejected("Fixed 60 fps preview session timed out")
             }, 6500)
         } catch (e: Exception) {
             Log.e(TAG, "Fixed60 session setup rejected", e)
@@ -282,11 +283,10 @@ internal class Fixed60VideoSession(
         characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
             ?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF) == true
 
-    private fun request(includeEncoder: Boolean, triggerFocus: Boolean = false): CaptureRequest {
+    private fun request(triggerFocus: Boolean = false): CaptureRequest {
         val cam = device ?: error("Camera closed")
         return cam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
             addTarget(previewSurface ?: error("Preview closed"))
-            if (includeEncoder) addTarget(encoderSurface ?: error("Encoder closed"))
             set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
             set(CaptureRequest.CONTROL_CAPTURE_INTENT, CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD)
             set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, LOCKED_FPS)
@@ -324,8 +324,8 @@ internal class Fixed60VideoSession(
         }.build()
     }
 
-    private fun submitRepeating(includeEncoder: Boolean) {
-        session?.setRepeatingRequest(request(includeEncoder), captureCallback, worker)
+    private fun submitRepeating() {
+        session?.setRepeatingRequest(request(), captureCallback, worker)
             ?: error("Session unavailable")
     }
 
@@ -363,7 +363,7 @@ internal class Fixed60VideoSession(
     }
 
     private fun changeRequest() {
-        if (ready && !closing && !finishing) runCatching { submitRepeating(recording && !paused) }
+        if (ready && !closing && !finishing) runCatching { submitRepeating() }
             .onFailure { Log.w(TAG, "Camera control update failed", it) }
     }
 
@@ -391,8 +391,8 @@ internal class Fixed60VideoSession(
             meteringRegion = MeteringRectangle(rect, MeteringRectangle.METERING_WEIGHT_MAX)
             runCatching {
                 if (ready && !closing && !finishing) {
-                    session?.capture(request(recording && !paused, true), captureCallback, worker)
-                    submitRepeating(recording && !paused)
+                    session?.capture(request(true), captureCallback, worker)
+                    submitRepeating()
                 }
             }.onFailure { Log.w(TAG, "Focus unavailable", it) }
         }
@@ -415,7 +415,8 @@ internal class Fixed60VideoSession(
                 return@post
             }
             try {
-                val cam = device ?: error("Camera unavailable")
+                if (device == null) error("Camera unavailable")
+                val bridge = relay ?: error("Camera GL relay unavailable")
                 val values = ContentValues().apply {
                     put(MediaStore.Video.Media.DISPLAY_NAME, "bitCamera_60_${System.currentTimeMillis()}.mp4")
                     put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
@@ -425,10 +426,31 @@ internal class Fixed60VideoSession(
                 val uri = context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
                     ?: error("Could not allocate output file")
                 outputUri = uri
-                // Configure the direct encoder BEFORE adding its surface to Camera2.
-                // The existing 1080p preview remains live during codec preparation.
+                // Keep camera session and its one output untouched. Attach only
+                // the encoder's EGL destination to the already-running relay.
                 prepareRealRecorder(sound, rotation, uri)
-                configureSession(cam, forRecording = true)
+                val direct = recorder ?: error("Hardware encoder unavailable")
+                direct.start()
+                captureStarted = true
+                bridge.attachEncoder(direct.surface) { error ->
+                    worker.post attached@{
+                        if (closing || recorder !== direct) return@attached
+                        if (error != null) {
+                            finishRecording(error)
+                        } else {
+                            recording = true
+                            paused = false
+                            slowWindows = 0; relaySlowWindows = 0
+                            rateFirst = 0L; rateLast = 0L; rateFrames = 0
+                            startedAt = SystemClock.elapsedRealtime()
+                            lastFrameWallTime = startedAt
+                            activeSince = startedAt
+                            elapsedBeforePause = 0L
+                            main.post { if (!closing) listener.onRecordingStarted() }
+                            worker.post(timer)
+                        }
+                    }
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Fixed60 record start failed", e)
                 val message = "Fixed 60 fps recording failed: ${e.message ?: "encoder unavailable"}"
@@ -459,13 +481,14 @@ internal class Fixed60VideoSession(
                 if (paused) {
                     recorder?.resume()
                     paused = false
-                    submitRepeating(true)
+                    relay?.setEncoding(true)
+                    relaySlowWindows = 0
                     activeSince = SystemClock.elapsedRealtime()
                     slowWindows = 0
                     rateFirst = 0L; rateLast = 0L; rateFrames = 0
                 } else {
+                    relay?.setEncoding(false)
                     recorder?.pause()
-                    submitRepeating(false)
                     elapsedBeforePause += SystemClock.elapsedRealtime() - activeSince
                     paused = true
                 }
@@ -482,15 +505,9 @@ internal class Fixed60VideoSession(
         if (recorder == null && outputUri == null && !recording) return
         finishing = true
         worker.removeCallbacks(timer)
-        val hadRecorder = recorder != null
-        if (captureStarted && session != null) runCatching { submitRepeating(false) }
-        // Invalidate pending recording-session callbacks before releasing its surface.
-        if (hadRecorder) {
-            sessionGeneration++
-            ready = false
-            runCatching { session?.stopRepeating() }
-            runCatching { session?.close() }; session = null
-        }
+        // Detach the encoder's EGL producer before signaling codec EOS.
+        // The camera stream and preview remain active at the same cadence.
+        relay?.detachEncoder()
         var valid = false
         val mr = recorder
         if (captureStarted && mr != null) {
@@ -498,7 +515,6 @@ internal class Fixed60VideoSession(
         }
         if (!captureStarted) runCatching { mr?.release() }
         recorder = null
-        encoderSurface = null
         captureStarted = false
         recording = false
         paused = false
@@ -509,9 +525,7 @@ internal class Fixed60VideoSession(
         outputFile = null
         finishing = false
         slowWindows = 0
-        // Restore a fresh full-HD locked preview immediately. File publication
-        // is independent of the Camera2 capture callbacks.
-        if (hadRecorder && !closing) device?.let { configureSession(it) }
+        // The original full-HD preview is still running. Publish independently.
         Thread({
             val published = if (valid && uri != null) {
                 runCatching {
@@ -553,7 +567,7 @@ internal class Fixed60VideoSession(
             ready = false
             runCatching { session?.close() }; session = null
             runCatching { device?.close() }; device = null
-            encoderSurface = null
+                relay?.close(); relay = null
             previewSurface = null
             val callbacks = synchronized(closeCallbacks) {
                 closed = true
