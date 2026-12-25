@@ -21,7 +21,7 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Direct surface-input hardware video encoder. MediaRecorder is not involved.
+ * Direct surface-input video encoder; prefer hardware, test actual codec support. MediaRecorder is not involved.
  * Mux the camera's genuine presentation timestamps and AAC mic samples to MP4.
  * All codec input/output and MediaMuxer writes are serialized on one drain thread.
  */
@@ -37,36 +37,49 @@ internal class Direct60Recorder private constructor(
         private const val FPS = 60
         private const val MAX_PENDING_BYTES = 12 * 1024 * 1024
 
-        private data class Candidate(val info: MediaCodecInfo, val mime: String, val supported60: Boolean, val bitrate: Int)
+        private data class Candidate(val name: String?, val mime: String, val bitrate: Int, val score: Int)
 
         fun prepare(size: Size, sound: Boolean, orientation: Int, muxer: MediaMuxer, onError: (String) -> Unit): Direct60Recorder {
-            val names = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
             val wantedBitrate = when {
                 size.width >= 3840 -> 48_000_000
                 size.width >= 1920 -> 18_000_000
                 else -> 9_000_000
             }
             val candidates = mutableListOf<Candidate>()
+            val names = runCatching { MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos.toList() }
+                .onFailure { Log.w(TAG, "Codec enumeration failed; will use type-based selection", it) }.getOrDefault(emptyList())
             for (info in names) {
-                if (!info.isEncoder || info.isAlias || (info.isSoftwareOnly && !info.isHardwareAccelerated)) continue
+                if (!info.isEncoder) continue
                 for (mime in listOf(MediaFormat.MIMETYPE_VIDEO_AVC, MediaFormat.MIMETYPE_VIDEO_HEVC)) {
                     if (info.supportedTypes.none { it.equals(mime, ignoreCase = true) }) continue
+                    var score = if (info.isHardwareAccelerated) 100 else if (!info.isSoftwareOnly) 60 else 0
+                    if (mime == MediaFormat.MIMETYPE_VIDEO_AVC) score += 5
+                    if (!info.isAlias) score += 3
+                    var bitrate = wantedBitrate
                     runCatching {
                         val caps = info.getCapabilitiesForType(mime)
-                        val vc = caps.videoCapabilities ?: return@runCatching
-                        if (!caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)) return@runCatching
-                        if (!vc.isSizeSupported(size.width, size.height)) return@runCatching
-                        candidates.add(Candidate(info, mime,
-                            vc.areSizeAndRateSupported(size.width, size.height, FPS.toDouble()),
-                            vc.bitrateRange.clamp(wantedBitrate)))
-                    }.onFailure { Log.w(TAG, "Could not query ${info.name}/$mime", it) }
+                        val vc = caps.videoCapabilities
+                        if (caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)) score += 20
+                        if (vc != null) {
+                            if (vc.isSizeSupported(size.width, size.height)) score += 15
+                            if (vc.areSizeAndRateSupported(size.width, size.height, FPS.toDouble())) score += 40
+                            bitrate = vc.bitrateRange.clamp(wantedBitrate)
+                        }
+                    }.onFailure { Log.w(TAG, "Bad codec capabilities for ${info.name}/$mime", it) }
+                    // Capabilities on OEM ports can be incomplete or false.
+                    // Never reject a codec solely because of the advertised
+                    // hardware flag, size/rate range or surface color list.
+                    candidates.add(Candidate(info.name, mime, bitrate, score))
                 }
             }
-            // Prefer explicitly advertised 60fps hardware and AVC. Some custom
-            // ROMs misreport max rate; also try size-compatible hardware directly.
-            candidates.sortWith(compareByDescending<Candidate> { it.supported60 }
-                .thenBy { if (it.mime == MediaFormat.MIMETYPE_VIDEO_AVC) 0 else 1 })
-            if (candidates.isEmpty()) error("No compatible hardware surface encoder for ${size.width}×${size.height}")
+            // Always try the platform's default AVC/HEVC encoder using the
+            // identical 60fps MediaFormat, even if enumeration returned none.
+            // A software/default codec is never reported as success unless
+            // its actual output sustains the requested cadence.
+            candidates.add(Candidate(null, MediaFormat.MIMETYPE_VIDEO_AVC, wantedBitrate, 90))
+            candidates.add(Candidate(null, MediaFormat.MIMETYPE_VIDEO_HEVC, wantedBitrate, 85))
+            candidates.sortByDescending { it.score }
+            Log.i(TAG, "Trying ${candidates.size} codecs at ${size.width}x${size.height}@60: ${candidates.map { it.name ?: "default ${it.mime}" }}")
             var lastError: Exception? = null
             for (candidate in candidates) {
                 for (advanced in listOf(true, false)) {
@@ -83,7 +96,8 @@ internal class Direct60Recorder private constructor(
                                 setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                             }
                         }
-                        val encoder = MediaCodec.createByCodecName(candidate.info.name)
+                        val encoder = if (candidate.name != null) MediaCodec.createByCodecName(candidate.name)
+                        else MediaCodec.createEncoderByType(candidate.mime)
                         codec = encoder
                         encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                         val target = encoder.createInputSurface()
@@ -92,7 +106,7 @@ internal class Direct60Recorder private constructor(
                         // Verify the selected component can START at 60 fps before
                         // committing its surface to a camera session.
                         encoder.start()
-                        Log.i(TAG, "Configured ${candidate.info.name} ${candidate.mime} $size at 60fps advanced=$advanced")
+                        Log.i(TAG, "Configured ${encoder.name} ${candidate.mime} $size at 60fps advanced=$advanced")
                         // A mic failure is not a reason to keep retrying video codecs.
                         try {
                             val audio = if (sound) AudioInput.prepare() else null
@@ -111,14 +125,14 @@ internal class Direct60Recorder private constructor(
                         throw IllegalStateException("Microphone/AAC setup failed: ${e.cause?.message}. Try Record sound off.", e)
                     } catch (e: Exception) {
                         lastError = e
-                        Log.w(TAG, "Direct 60fps codec rejected: ${candidate.info.name}, advanced=$advanced", e)
+                        Log.w(TAG, "Direct 60fps codec rejected: ${candidate.name ?: "default"}, advanced=$advanced", e)
                         runCatching { codec?.stop() }
                         runCatching { input?.release() }
                         runCatching { codec?.release() }
                     }
                 }
             }
-            throw IllegalStateException("Direct hardware encoder configuration failed: ${lastError?.message ?: "unsupported"}", lastError)
+            throw IllegalStateException("No usable 60 fps encoder could be started: ${lastError?.message ?: "unsupported"}", lastError)
         }
     }
 
