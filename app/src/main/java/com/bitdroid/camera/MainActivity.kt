@@ -12,6 +12,13 @@ import android.graphics.*
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.net.Uri
+import android.hardware.camera2.CameraCharacteristics
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaRecorder
+import android.util.Range
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -41,6 +48,11 @@ class MainActivity : ComponentActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private lateinit var root: LinearLayout
+    private lateinit var stage: FrameLayout
+    private lateinit var finderSlot: FrameLayout
+    private lateinit var topBar: LinearLayout
+    private lateinit var bottomDeck: LinearLayout
+    private lateinit var fpsControl: TextView
     private lateinit var finderHost: FinderHost
     private lateinit var finder: FrameLayout
     private lateinit var preview: PreviewView
@@ -85,6 +97,8 @@ class MainActivity : ComponentActivity() {
     private var actualZoom = 1f
     private var torch = false
     private var activeQuality = Quality.FHD
+    private var activeFps = Range(30, 30)
+    private var videoAspect = 16f / 9f
     private var targetRotation = Surface.ROTATION_0
     private var orientationListener: OrientationEventListener? = null
     private var dotAnimation: ValueAnimator? = null
@@ -120,6 +134,9 @@ class MainActivity : ComponentActivity() {
     private fun qualityName(q: Quality) = when(q) {
         Quality.UHD -> "4K"; Quality.FHD -> "1080p"; Quality.HD -> "720p"; Quality.SD -> "480p"; else -> "Auto"
     }
+    private fun wantedFps() = if (prefs.getInt("fps", 30) == 60) 60 else 30
+    private fun fpsLabel(range: Range<Int>) =
+        if (range.lower == range.upper) "${range.upper} fps" else "${range.lower}–${range.upper}"
     private fun wantedQuality() = when(prefs.getInt("quality", 0)) {
         1 -> Quality.HD; 2 -> Quality.SD; 3 -> Quality.UHD; else -> Quality.FHD
     }
@@ -179,11 +196,13 @@ class MainActivity : ComponentActivity() {
 
     // Keep the actual camera surface at the capture aspect ratio. The surrounding
     // space is the same pure-black background as the controls, rather than a card.
+    private fun finderAspect() = if (mode == "Video") videoAspect else if (prefs.getInt("ratio", 0) == 1) 16f / 9f else 4f / 3f
+
     private inner class FinderHost : FrameLayout(this@MainActivity) {
         override fun onMeasure(widthSpec: Int, heightSpec: Int) {
             super.onMeasure(widthSpec, heightSpec)
             val child = getChildAt(0) ?: return
-            val ratio = if (mode == "Video" || prefs.getInt("ratio", 0) == 1) 16f/9f else 4f/3f
+            val ratio = finderAspect()
             val w = min(measuredWidth, (measuredHeight / ratio).roundToInt()).coerceAtLeast(0)
             val h = min(measuredHeight, (w * ratio).roundToInt()).coerceAtLeast(0)
             child.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY))
@@ -196,8 +215,11 @@ class MainActivity : ComponentActivity() {
             setBackgroundColor(ink); setForceDarkAllowed(false)
             setPadding(0, 0, 0, dp(2))
         }
-        setContentView(root)
+        stage = FrameLayout(this).apply { setBackgroundColor(ink); setForceDarkAllowed(false) }
+        stage.addView(root, FrameLayout.LayoutParams(-1, -1))
+        setContentView(stage)
         val top = row().apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(10), 0, dp(10), 0) }
+        topBar = top
         root.addView(top, LinearLayout.LayoutParams(-1, dp(44)))
         // Flash and timer/sound are now in a compact popover rather than large permanent buttons.
         flashControl = chip("Flash off") { if (!binding && !busy) changeFlash() }
@@ -220,6 +242,11 @@ class MainActivity : ComponentActivity() {
             setOnClickListener { if (!locked) if (mode == "Video") selectVideoQuality() else choose("Aspect ratio", "ratio", arrayOf("4:3", "16:9")) }
         }
         top.addView(optionControl, LinearLayout.LayoutParams(dp(66), dp(40)))
+        fpsControl = label("30 fps", 12f, muted).apply {
+            background = ripple(Color.TRANSPARENT, 18)
+            setOnClickListener { if (!locked && mode == "Video") selectVideoFps() }
+        }
+        top.addView(fpsControl, LinearLayout.LayoutParams(dp(63), dp(40)))
         top.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
         exposureControl = IconControl("exposure", "Exposure compensation") { if (!binding) showExposure() }.apply {
             background = ripple(Color.TRANSPARENT, 22)
@@ -231,7 +258,9 @@ class MainActivity : ComponentActivity() {
         top.addView(settingsControl, LinearLayout.LayoutParams(dp(42), dp(44)))
 
         finderHost = FinderHost().apply { setBackgroundColor(ink); setForceDarkAllowed(false) }
-        root.addView(finderHost, LinearLayout.LayoutParams(-1, 0, 1f))
+        finderSlot = FrameLayout(this).apply { setForceDarkAllowed(false) }
+        root.addView(finderSlot, LinearLayout.LayoutParams(-1, 0, 1f))
+        finderSlot.addView(finderHost, FrameLayout.LayoutParams(-1, -1))
         finder = FrameLayout(this).apply { setBackgroundColor(ink); setForceDarkAllowed(false) }
         finderHost.addView(finder, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
         preview = PreviewView(this).apply {
@@ -243,7 +272,7 @@ class MainActivity : ComponentActivity() {
         if (prefs.getBoolean("grid", false)) finder.addView(object : View(this) {
             private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x55ffffff; strokeWidth = dp(1).toFloat() }
             override fun onDraw(c: Canvas) {
-                val ratio = if (mode == "Video" || prefs.getInt("ratio", 0) == 1) 16f/9f else 4f/3f
+                val ratio = finderAspect()
                 val w = min(width.toFloat(), height / ratio)
                 val h = min(height.toFloat(), width * ratio)
                 val l = (width - w) / 2; val t = (height - h) / 2
@@ -274,8 +303,10 @@ class MainActivity : ComponentActivity() {
 
         zoomStrip = ZoomStrip()
         // A dedicated compact lens row, separate from the image.
+        bottomDeck = column().apply { setForceDarkAllowed(false) }
+        root.addView(bottomDeck, LinearLayout.LayoutParams(-1, -2))
         val zoomRow = row().apply { gravity = Gravity.CENTER }
-        root.addView(zoomRow, LinearLayout.LayoutParams(-1, dp(44)))
+        bottomDeck.addView(zoomRow, LinearLayout.LayoutParams(-1, dp(44)))
         zoomRow.addView(zoomStrip, LinearLayout.LayoutParams(dp(164), dp(40)))
         ruler = column().apply {
             background = bg(0xed17191d.toInt(), 16); setPadding(dp(14), dp(8), dp(14), dp(2)); gravity = Gravity.CENTER
@@ -300,7 +331,7 @@ class MainActivity : ComponentActivity() {
         configurePreviewGestures()
 
         val controls = row().apply { gravity = Gravity.CENTER; setPadding(dp(30), 0, dp(30), 0) }
-        root.addView(controls, LinearLayout.LayoutParams(-1, dp(84)))
+        bottomDeck.addView(controls, LinearLayout.LayoutParams(-1, dp(84)))
         // The camera switch and gallery share the same optical weight and sit on either side of capture.
         sideControl = IconControl("switch", "Switch camera") { if (activeRecording) togglePause() else switchCamera() }.apply {
             background = ripple(0xff17191c.toInt(), 28, 0xff555960.toInt())
@@ -319,7 +350,7 @@ class MainActivity : ComponentActivity() {
         controls.addView(FrameLayout(this).apply { addView(gallery, FrameLayout.LayoutParams(dp(46), dp(46), Gravity.CENTER)) }, LinearLayout.LayoutParams(0, -1, 1f))
 
         modeRow = row().apply { gravity = Gravity.CENTER; setPadding(dp(16), 0, dp(16), 0) }
-        root.addView(modeRow, LinearLayout.LayoutParams(-1, dp(44)))
+        bottomDeck.addView(modeRow, LinearLayout.LayoutParams(-1, dp(44)))
         for (name in listOf("Photo", "Video", "Detail")) {
             val item = label(name, 13f).apply {
                 setPadding(0, dp(3), 0, dp(3))
@@ -327,11 +358,42 @@ class MainActivity : ComponentActivity() {
             }
             modeRow.addView(item, LinearLayout.LayoutParams(dp(86), -1))
         }
+        applyFinderLayout()
         updateTop()
         updateModes(false)
         updateZoomUi()
         updateCaptureUi()
         updateThumbnail()
+    }
+
+    // Video gets the entire screen as its measuring area. Controls remain in the
+    // same positions but overlay the matching 16:9 image rather than shrinking it.
+    private fun applyFinderLayout() {
+        val movie = mode == "Video"
+        val target: FrameLayout = if (movie) stage else finderSlot
+        if (finderHost.parent !== target) {
+            (finderHost.parent as? ViewGroup)?.removeView(finderHost)
+            target.addView(finderHost, 0, FrameLayout.LayoutParams(-1, -1))
+        }
+        val params = finder.layoutParams as FrameLayout.LayoutParams
+        params.gravity = if (movie) Gravity.TOP or Gravity.CENTER_HORIZONTAL else Gravity.CENTER
+        finder.layoutParams = params
+        preview.scaleType = if (movie) PreviewView.ScaleType.FIT_CENTER else PreviewView.ScaleType.FILL_CENTER
+        root.setBackgroundColor(if (movie) Color.TRANSPARENT else ink)
+        topBar.background = if (movie) GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0xb5000000.toInt(), 0x22000000)) else null
+        bottomDeck.background = if (movie) GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0x00000000, 0x82000000.toInt(), 0xff000000.toInt())) else null
+        fpsControl.visibility = if (movie) View.VISIBLE else View.GONE
+        val rulerParams = ruler.layoutParams as FrameLayout.LayoutParams
+        rulerParams.bottomMargin = dp(if (movie) 136 else 10)
+        ruler.layoutParams = rulerParams
+        // Keep the recording indicator under the transparent top bar.
+        val hudParams = hud.layoutParams as FrameLayout.LayoutParams
+        hudParams.topMargin = dp(if (movie) 53 else 14)
+        hud.layoutParams = hudParams
+        val noticeParams = notice.layoutParams as FrameLayout.LayoutParams
+        noticeParams.topMargin = dp(if (movie) 53 else 14)
+        notice.layoutParams = noticeParams
+        finderHost.requestLayout()
     }
 
     private fun showQuickControls(anchor: View) {
@@ -360,11 +422,13 @@ class MainActivity : ComponentActivity() {
         val videoMode = mode == "Video"
         flashControl.text = if (videoMode) if (torch) "Torch on" else "Torch off" else arrayOf("Flash off", "Flash auto", "Flash on")[prefs.getInt("flash", 0).coerceIn(0, 2)]
         optionControl.text = if (videoMode) qualityName(activeQuality) else if (prefs.getInt("ratio", 0) == 0) "4:3" else "16:9"
+        fpsControl.text = fpsLabel(activeFps)
+        fpsControl.contentDescription = "Video frame rate target, ${fpsLabel(activeFps)}"
         secondaryControl.text = if (videoMode) if (prefs.getBoolean("audio", true)) "Sound on" else "Muted"
             else arrayOf("Timer off", "2 sec", "5 sec", "10 sec")[prefs.getInt("timer", 0).coerceIn(0, 3)]
         optionControl.contentDescription = if (videoMode) "Video quality, ${optionControl.text}" else "Photo aspect ratio, ${optionControl.text}"
         flashControl.alpha = if (camera?.cameraInfo?.hasFlashUnit() == false) .4f else 1f
-        listOf(optionControl, secondaryControl, settingsControl).forEach { it.alpha = if (activeRecording) .35f else 1f }
+        listOf(optionControl, fpsControl, secondaryControl, settingsControl).forEach { it.alpha = if (activeRecording) .35f else 1f }
     }
 
     private fun updateModes(animate: Boolean) {
@@ -391,6 +455,8 @@ class MainActivity : ComponentActivity() {
         if (locked || next == mode) return
         mode = next; haptic()
         activeQuality = wantedQuality()
+        activeFps = Range(wantedFps(), wantedFps())
+        applyFinderLayout()
         updateModes(true); updateTop(); updateCaptureUi()
         bind()
     }
@@ -404,12 +470,76 @@ class MainActivity : ComponentActivity() {
 
     private fun selector() = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
 
-    private fun availableQualities(): List<Quality> {
-        return runCatching {
-            val p = provider ?: return emptyList()
-            val info = selector().filter(p.availableCameraInfos).firstOrNull() ?: return emptyList()
-            QualitySelector.getSupportedQualities(info)
-        }.getOrDefault(emptyList())
+    private fun selectedCameraInfo(): CameraInfo? = runCatching {
+        provider?.availableCameraInfos?.let { selector().filter(it).firstOrNull() }
+    }.getOrNull()
+
+    private fun availableQualities(): List<Quality> =
+        selectedCameraInfo()?.let { info -> runCatching { QualitySelector.getSupportedQualities(info) }.getOrDefault(emptyList()) } ?: emptyList()
+
+    private fun qualitySize(info: CameraInfo, quality: Quality): Size? =
+        runCatching { QualitySelector.getResolution(info, quality) }.getOrNull()
+
+    // Query both AE frame-rate ranges and the stream duration for the selected
+    // recording resolution. A 60 fps camera does not necessarily support 4K60.
+    @androidx.annotation.OptIn(markerClass = [ExperimentalCamera2Interop::class])
+    private fun frameRateRange(info: CameraInfo, quality: Quality, fps: Int): Range<Int>? {
+        val ranges = runCatching { info.supportedFrameRateRanges }.getOrDefault(emptySet())
+        val exact = ranges.firstOrNull { it.lower == fps && it.upper == fps }
+        val candidate = exact ?: ranges.filter { it.upper == fps && it.lower <= fps }.maxByOrNull { it.lower }
+        if (fps == 60) {
+            if (candidate == null) return null
+            val dimensions = qualitySize(info, quality)
+            val duration = if (dimensions == null) 0L else runCatching {
+                val map = Camera2CameraInfo.from(info).getCameraCharacteristic(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                if (map == null) 0L else runCatching { map.getOutputMinFrameDuration(ImageFormat.PRIVATE, dimensions) }
+                    .getOrElse { runCatching { map.getOutputMinFrameDuration(MediaRecorder::class.java, dimensions) }.getOrDefault(0L) }
+            }.getOrDefault(0L)
+            // Allow small timing-rounding differences in camera characteristics.
+            if (duration > 18_000_000L) return null
+        }
+        return candidate ?: if (fps == 30) Range(30, 30) else null
+    }
+
+    private fun bindVideo(p: ProcessCameraProvider, selection: CameraSelector): Camera {
+        val info = selectedCameraInfo() ?: error("No camera available")
+        val wanted = wantedQuality()
+        val requestedFps = wantedFps()
+        val supported = availableQualities()
+        val all = listOf(Quality.UHD, Quality.FHD, Quality.HD, Quality.SD)
+        val position = all.indexOf(wanted).coerceAtLeast(0)
+        val options = (all.drop(position) + all.take(position).reversed()).filter { supported.isEmpty() || it in supported }
+        var failure: Exception? = null
+        for (quality in options) {
+            for (fps in listOf(requestedFps, 30).distinct()) {
+                val range = frameRateRange(info, quality, fps) ?: continue
+                val resolution = qualitySize(info, quality)
+                val aspect = resolution?.let { max(it.width, it.height).toFloat() / min(it.width, it.height) } ?: 16f/9f
+                // A strict selector prevents silently claiming 4K when a lower profile is used.
+                val recorder = Recorder.Builder().setQualitySelector(QualitySelector.from(quality)).build()
+                val useCase = VideoCapture.Builder(recorder).setTargetRotation(targetRotation)
+                    .setTargetFrameRate(range).build()
+                val pr = Preview.Builder().setTargetAspectRatio(if (aspect > 1.55f) AspectRatio.RATIO_16_9 else AspectRatio.RATIO_4_3)
+                    .setTargetFrameRate(range).build()
+                pr.setSurfaceProvider(preview.surfaceProvider)
+                try {
+                    val bound = p.bindToLifecycle(this, selection, pr, useCase)
+                    video = useCase
+                    activeQuality = quality
+                    activeFps = range
+                    videoAspect = aspect
+                    finderHost.requestLayout()
+                    if (quality != wanted || fps != requestedFps) {
+                        toast("Camera limited to ${qualityName(quality)} · ${fpsLabel(range)}")
+                    }
+                    return bound
+                } catch (e: Exception) {
+                    failure = e
+                    p.unbindAll()
+                }
+            }
+        }
+        throw failure ?: IllegalStateException("No supported video recording configuration")
     }
 
     private fun bind() {
@@ -425,21 +555,12 @@ class MainActivity : ComponentActivity() {
             p.unbindAll()
             camera = null; capture = null; video = null; torch = false
             val selected = selector()
-            val ratio = if (mode == "Video" || prefs.getInt("ratio", 0) != 0) AspectRatio.RATIO_16_9 else AspectRatio.RATIO_4_3
-            val pr = Preview.Builder().setTargetAspectRatio(ratio).build()
-            pr.setSurfaceProvider(preview.surfaceProvider)
             val connected = if (mode == "Video") {
-                val wanted = wantedQuality()
-                val supported = availableQualities()
-                val all = listOf(Quality.UHD, Quality.FHD, Quality.HD, Quality.SD)
-                val position = all.indexOf(wanted).coerceAtLeast(0)
-                val options = (all.drop(position) + all.take(position).reversed()).filter { supported.isEmpty() || it in supported }
-                activeQuality = options.firstOrNull() ?: wanted
-                val rec = Recorder.Builder().setQualitySelector(QualitySelector.fromOrderedList(options.ifEmpty { listOf(wanted) })).build()
-                val useCase = VideoCapture.withOutput(rec).apply { targetRotation = this@MainActivity.targetRotation }
-                video = useCase
-                p.bindToLifecycle(this, selected, pr, useCase)
+                bindVideo(p, selected)
             } else {
+                val ratio = if (prefs.getInt("ratio", 0) != 0) AspectRatio.RATIO_16_9 else AspectRatio.RATIO_4_3
+                val pr = Preview.Builder().setTargetAspectRatio(ratio).build()
+                pr.setSurfaceProvider(preview.surfaceProvider)
                 val useCase = ImageCapture.Builder().setTargetAspectRatio(ratio).setTargetRotation(targetRotation)
                     .setCaptureMode(if (prefs.getBoolean("speed", false) && mode != "Detail") ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY else ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                     .setJpegQuality(if (mode == "Detail") 100 else 95).build()
@@ -519,14 +640,38 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun selectVideoQuality() {
+    private fun selectVideoQuality(rebind: Boolean = true, onChanged: () -> Unit = {}) {
         val supported = availableQualities()
         val mapping = listOf(3 to Quality.UHD, 0 to Quality.FHD, 1 to Quality.HD, 2 to Quality.SD)
-        val options = mapping.filter { supported.isEmpty() || it.second in supported }
-        if (options.isEmpty()) { toast("No supported video quality"); return }
-        AlertDialog.Builder(this).setTitle("Video quality")
-            .setSingleChoiceItems(options.map { qualityName(it.second) }.toTypedArray(), options.indexOfFirst { it.second == activeQuality }) { dialog, index ->
-                prefs.edit().putInt("quality", options[index].first).apply(); dialog.dismiss(); bind()
+        val info = selectedCameraInfo()
+        val descriptions = mapping.map { (_, quality) ->
+            val dimensions = info?.let { qualitySize(it, quality) }
+            val detail = dimensions?.let { " · ${max(it.width, it.height)}×${min(it.width, it.height)}" } ?: ""
+            qualityName(quality) + detail + if (quality !in supported) " (unavailable)" else ""
+        }
+        AlertDialog.Builder(this).setTitle("Video resolution")
+            .setSingleChoiceItems(descriptions.toTypedArray(), mapping.indexOfFirst { it.second == wantedQuality() }) { dialog, index ->
+                val (key, quality) = mapping[index]
+                if (quality !in supported) { toast("This camera does not expose ${qualityName(quality)}"); return@setSingleChoiceItems }
+                prefs.edit().putInt("quality", key).apply()
+                if (wantedFps() == 60 && info?.let { frameRateRange(it, quality, 60) } == null) {
+                    prefs.edit().putInt("fps", 30).apply()
+                    toast("60 fps is unavailable at this resolution")
+                }
+                dialog.dismiss(); onChanged(); if (rebind) bind()
+            }.setNegativeButton("Cancel", null).show()
+    }
+
+    private fun selectVideoFps(rebind: Boolean = true, onChanged: () -> Unit = {}) {
+        val info = selectedCameraInfo()
+        val quality = wantedQuality()
+        val supported60 = info?.let { frameRateRange(it, quality, 60) } != null
+        val options = arrayOf("30 fps", if (supported60) "60 fps" else "60 fps (unavailable at ${qualityName(quality)})")
+        AlertDialog.Builder(this).setTitle("Frame rate")
+            .setSingleChoiceItems(options, if (wantedFps() == 60) 1 else 0) { dialog, index ->
+                if (index == 1 && !supported60) { toast("This camera cannot record ${qualityName(quality)} at 60 fps"); return@setSingleChoiceItems }
+                prefs.edit().putInt("fps", if (index == 1) 60 else 30).apply()
+                dialog.dismiss(); onChanged(); if (rebind) bind()
             }.setNegativeButton("Cancel", null).show()
     }
 
@@ -721,6 +866,8 @@ class MainActivity : ComponentActivity() {
             recordingStopping = true; it.stop(); updateCaptureUi(); return
         }
         val v = video ?: return
+        val recordingQuality = activeQuality
+        val recordingFps = activeFps.upper
         val withAudio = !silent && prefs.getBoolean("audio", true)
         if (withAudio && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2); return
@@ -746,7 +893,11 @@ class MainActivity : ComponentActivity() {
                     }
                     is VideoRecordEvent.Finalize -> {
                         recording = null; recordingStarting = false; recordingStopping = false; paused = false; stopDot(); updateCaptureUi()
-                        if (!event.hasError()) { lastUri(event.outputResults.outputUri); toast("Video saved") }
+                        if (!event.hasError()) {
+                            val uri = event.outputResults.outputUri
+                            lastUri(uri)
+                            verifySavedVideo(uri, recordingQuality, recordingFps)
+                        }
                         else toast("Recording ended with error ${event.error}")
                     }
                     else -> {}
@@ -755,6 +906,48 @@ class MainActivity : ComponentActivity() {
         } catch(e: Exception) {
             recording = null; recordingStarting = false; recordingStopping = false; paused = false; stopDot(); updateCaptureUi()
             toast(e.message ?: "Recording unavailable")
+        }
+    }
+
+    private fun verifySavedVideo(uri: Uri, quality: Quality, targetFps: Int) {
+        if (isDestroyed || worker.isShutdown || uri == Uri.EMPTY) return
+        worker.execute {
+            val description = runCatching {
+                val extractor = MediaExtractor()
+                try {
+                    extractor.setDataSource(this, uri, null)
+                    val track = (0 until extractor.trackCount).firstOrNull { index ->
+                        extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
+                    } ?: error("Missing video track")
+                    val format = extractor.getTrackFormat(track)
+                    val width = format.getInteger(MediaFormat.KEY_WIDTH)
+                    val height = format.getInteger(MediaFormat.KEY_HEIGHT)
+                    val longSide = max(width, height)
+                    val shortSide = min(width, height)
+                    extractor.selectTrack(track)
+                    var count = 0
+                    var first = Long.MAX_VALUE
+                    var last = Long.MIN_VALUE
+                    // Measure encoded sample timestamps, not just the nominal FPS metadata.
+                    while (extractor.sampleTime >= 0 && count < 181) {
+                        val time = extractor.sampleTime
+                        first = min(first, time); last = max(last, time)
+                        count++
+                        if (!extractor.advance()) break
+                    }
+                    val measured = if (count >= 5 && last > first) (count-1) * 1_000_000.0 / (last-first) else null
+                    val actual = "${longSide}×${shortSide}" + (measured?.let { " · ~${it.roundToInt()} fps" } ?: "")
+                    val resolutionMismatch = when (quality) {
+                        Quality.UHD -> longSide < 3840 || shortSide < 2160
+                        Quality.FHD -> longSide < 1920 || shortSide < 1080
+                        Quality.HD -> longSide < 1280 || shortSide < 720
+                        else -> false
+                    }
+                    val fpsMismatch = measured != null && measured < targetFps * .90
+                    if (resolutionMismatch || fpsMismatch) "Saved $actual (camera limited output)" else "Saved $actual"
+                } finally { extractor.release() }
+            }.getOrDefault("Video saved · stream details unavailable")
+            handler.post { if (!isDestroyed) toast(description) }
         }
     }
 
@@ -972,7 +1165,18 @@ class MainActivity : ComponentActivity() {
         choice("Timer","timer",arrayOf("Off","2 seconds","5 seconds","10 seconds"))
         toggle("Prioritize capture speed","Reduce the delay between photos","speed",false)
         section("Video")
-        choice("Resolution preference","quality",arrayOf("1080p","720p","480p","4K"))
+        val resolutionRow = item("Video resolution", qualityName(wantedQuality()))
+        val resolutionSummary = (resolutionRow.getChildAt(0) as LinearLayout).getChildAt(1) as TextView
+        resolutionRow.addView(label("›",24f,muted))
+        val fpsRow = item("Frame rate", "${wantedFps()} fps")
+        val fpsSummary = (fpsRow.getChildAt(0) as LinearLayout).getChildAt(1) as TextView
+        fpsRow.addView(label("›",24f,muted))
+        val refreshVideoSettings = {
+            resolutionSummary.text = qualityName(wantedQuality())
+            fpsSummary.text = "${wantedFps()} fps"
+        }
+        resolutionRow.setOnClickListener { selectVideoQuality(false, refreshVideoSettings) }
+        fpsRow.setOnClickListener { selectVideoFps(false, refreshVideoSettings) }
         toggle("Record sound","Use the microphone when recording","audio",true)
         section("Viewfinder")
         toggle("Grid lines","Show a rule of thirds grid","grid",false)

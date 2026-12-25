@@ -36,7 +36,7 @@ jobs:
           files: bitCamera.apk
           make_latest: true
           body: |
-            Refined edge-to-edge camera deck, compact quick controls, white shutter, circular lens presets, swipe/drag zoom, and forced-dark opt-out for better custom ROM rendering. Video pause/resume and recording timer retained.
+            Full-width video viewfinder, hardware-aware 4K resolution and 30/60 fps targets, saved-stream resolution/FPS verification, and the new Night Lens adaptive icon. Photo layout, zoom, pause/resume and recording timer retained.
             Video resolutions depend on the device camera; 0.5× is available only where the active camera supports it.
             The APK is built and signature-verified by CI. Hardware compatibility is not yet verified. Temporary signing key: updating may require reinstalling.
 
