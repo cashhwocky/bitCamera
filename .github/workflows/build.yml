@@ -31,10 +31,12 @@ jobs:
           path: bitCamera.apk
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.1.${{ github.run_number }}
-          name: bitCamera v0.1.${{ github.run_number }}
+          tag_name: v0.2.${{ github.run_number }}
+          name: bitCamera v0.2.${{ github.run_number }}
           files: bitCamera.apk
           make_latest: true
           body: |
-            Initial camera preview with native capture and optional local Gemma scene advice.
-            Hardware compatibility is not yet verified. Temporary signing key: future builds may require reinstalling.
+            Redesigned bitCamera: animated capture controls, hardware-aware zoom presets and drag-to-zoom ruler, pinch zoom, focus feedback and video pause/resume.
+            Video resolutions depend on the device camera; 0.5× is available only where the active camera supports it.
+            The APK is built and signature-verified by CI. Hardware compatibility is not yet verified. Temporary signing key: updating may require reinstalling.
+
