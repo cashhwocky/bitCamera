@@ -13,12 +13,19 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.net.Uri
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.util.Range
 import android.util.Log
 import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import android.os.Bundle
 import android.os.Handler
@@ -107,12 +114,18 @@ class MainActivity : ComponentActivity() {
         val quality: Quality,
         val fps: Range<Int>,
         val autoFps: Boolean,
-        val implementation: PreviewView.ImplementationMode
+        val implementation: PreviewView.ImplementationMode,
+        val syncPreviewCadence: Boolean = false,
+        val lockHardwareCadence: Boolean = false
     )
     private var videoPlans = emptyList<VideoPlan>()
     private var nextVideoPlan = 0
     private var activeVideoPlan: VideoPlan? = null
     private var previousPreviewLit = false
+    private var sensorFps: Int? = null
+    private var slowSensorWindows = 0
+    private var cadenceRetried = false
+    private var recordStartGeneration = 0
     private var targetRotation = Surface.ROTATION_0
     private var orientationListener: OrientationEventListener? = null
     private var dotAnimation: ValueAnimator? = null
@@ -436,13 +449,22 @@ class MainActivity : ComponentActivity() {
         val videoMode = mode == "Video"
         flashControl.text = if (videoMode) if (torch) "Torch on" else "Torch off" else arrayOf("Flash off", "Flash auto", "Flash on")[prefs.getInt("flash", 0).coerceIn(0, 2)]
         optionControl.text = if (videoMode) qualityName(activeQuality) else if (prefs.getInt("ratio", 0) == 0) "4:3" else "16:9"
-        fpsControl.text = fpsLabel(activeFps)
-        fpsControl.contentDescription = "Video frame rate target, ${fpsLabel(activeFps)}"
+        updateFpsIndicator()
         secondaryControl.text = if (videoMode) if (prefs.getBoolean("audio", true)) "Sound on" else "Muted"
             else arrayOf("Timer off", "2 sec", "5 sec", "10 sec")[prefs.getInt("timer", 0).coerceIn(0, 3)]
         optionControl.contentDescription = if (videoMode) "Video quality, ${optionControl.text}" else "Photo aspect ratio, ${optionControl.text}"
         flashControl.alpha = if (camera?.cameraInfo?.hasFlashUnit() == false) .4f else 1f
-        listOf(optionControl, fpsControl, secondaryControl, settingsControl).forEach { it.alpha = if (activeRecording) .35f else 1f }
+        listOf(optionControl, secondaryControl, settingsControl).forEach { it.alpha = if (activeRecording) .35f else 1f }
+        fpsControl.alpha = 1f
+    }
+
+    private fun updateFpsIndicator() {
+        val measured = sensorFps.takeIf { recording != null && !paused && !recordingStarting }
+        fpsControl.text = measured?.let { "~${it} fps" } ?: fpsLabel(activeFps)
+        fpsControl.contentDescription = measured?.let {
+            "Measured camera sensor cadence, approximately ${it} frames per second; saved video is checked separately"
+        } ?: "Video frame rate target, ${fpsLabel(activeFps)}"
+        fpsControl.setTextColor(if (measured != null && activeFps.upper == 60 && measured < 54) coral else muted)
     }
 
     private fun updateModes(animate: Boolean) {
@@ -548,12 +570,22 @@ class MainActivity : ComponentActivity() {
             for (fps in listOf(wantedRate, 30).distinct()) {
                 val range = frameRateRange(info, quality, fps) ?: continue
                 if (fps == 60) {
-                    // SurfaceView minimizes display overhead; the video output alone sets
-                    // the target cadence. A fixed 60 range is preferred when advertised.
-                    result.add(VideoPlan(quality, range, false, fast))
-                    result.add(VideoPlan(quality, range, false, compatible))
+                    // Align the stream spec used by the encoder with the preview.
+                    // In particular, a 1080p60 preview that saves 30 fps can be
+                    // caused by the session re-negotiating FPS when recording starts.
+                    if (quality == Quality.FHD) {
+                        result.add(VideoPlan(quality, range, false, fast, true, true))
+                        result.add(VideoPlan(quality, range, false, compatible, true, true))
+                    }
+                    result.add(VideoPlan(quality, range, false, fast, false, true))
+                    result.add(VideoPlan(quality, range, false, compatible, false, true))
+                    if (quality != Quality.FHD) result.add(VideoPlan(quality, range, false, fast, true, true))
+                    // Retain a non-interop compatibility path for devices whose
+                    // Camera2 implementation rejects a fixed request override.
+                    result.add(VideoPlan(quality, range, false, fast, true, false))
+                    result.add(VideoPlan(quality, range, false, compatible, false, false))
                     val variable = ranges.filter { it.upper == 60 && it.lower < 60 }.maxByOrNull { it.lower }
-                    if (variable != null && variable != range) result.add(VideoPlan(quality, variable, false, fast))
+                    if (variable != null && variable != range) result.add(VideoPlan(quality, variable, false, fast, true, true))
                 } else if (quality == Quality.UHD) {
                     // A 4K encoder plus preview can fail if both use cases request a
                     // fixed AE FPS range. First let the native 4K profile negotiate.
@@ -585,6 +617,75 @@ class MainActivity : ComponentActivity() {
         return Preview.Builder().setResolutionSelector(selector)
     }
 
+    // Capture-result timestamps measure sensor cadence independently of preview
+    // rendering and of whatever nominal frame rate the MP4 encoder reports.
+    private fun cadenceCallback(plan: VideoPlan, generation: Int) =
+        object : CameraCaptureSession.CaptureCallback() {
+            private var first = 0L
+            private var last = 0L
+            private var frames = 0
+            @Synchronized
+            override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+                val timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+                if (timestamp <= last) return
+                if (first == 0L) first = timestamp
+                last = timestamp
+                frames++
+                val elapsed = timestamp - first
+                if (elapsed < 1_250_000_000L || frames < 2) return
+                val measured = ((frames - 1) * 1_000_000_000.0 / elapsed).roundToInt()
+                val applied = result.get(CaptureResult.CONTROL_AE_TARGET_FPS_RANGE)
+                val requested = request.get(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE)
+                val frameDuration = result.get(CaptureResult.SENSOR_FRAME_DURATION)
+                first = timestamp
+                frames = 1
+                handler.post {
+                    if (isDestroyed || generation != bindGeneration || activeVideoPlan !== plan) return@post
+                    Log.i("BitCameraVideo", "Sensor ${measured}fps, requested=$requested, applied=$applied, frameDuration=$frameDuration, recording=${recording != null}")
+                    sensorFps = measured
+                    if (recording != null && !paused && activeFps.upper == 60) {
+                        slowSensorWindows = if (measured < 54) slowSensorWindows + 1 else 0
+                        updateFpsIndicator()
+                        if (slowSensorWindows >= 2 && !cadenceRetried && plan.lockHardwareCadence) {
+                            cadenceRetried = true
+                            applyRecordingCadence(camera, plan, "slow recording sensor cadence")
+                        }
+                    }
+                }
+            }
+        }
+
+    @androidx.annotation.OptIn(markerClass = [ExperimentalCamera2Interop::class])
+    private fun applyRecordingCadence(
+        connected: Camera?,
+        plan: VideoPlan?,
+        reason: String,
+        onApplied: (() -> Unit)? = null
+    ) {
+        if (connected == null || plan == null || plan.fps.upper != 60 || !plan.lockHardwareCadence) {
+            onApplied?.invoke()
+            return
+        }
+        // This range has already been validated against the lens's advertised AE
+        // ranges. Reapply only this key rather than replacing other camera options.
+        try {
+            val options = CaptureRequestOptions.Builder()
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, plan.fps).build()
+            val future = Camera2CameraControl.from(connected.cameraControl).addCaptureRequestOptions(options)
+            Log.i("BitCameraVideo", "Requesting ${plan.fps} for $reason")
+            future.addListener({
+                runCatching { future.get() }.onSuccess {
+                    Log.i("BitCameraVideo", "AE cadence applied for $reason")
+                }.onFailure { Log.w("BitCameraVideo", "AE cadence request failed for $reason", it) }
+                onApplied?.invoke()
+            }, ContextCompat.getMainExecutor(this))
+        } catch (e: Exception) {
+            Log.w("BitCameraVideo", "Could not apply camera cadence for $reason", e)
+            onApplied?.invoke()
+        }
+    }
+
+    @androidx.annotation.OptIn(markerClass = [ExperimentalCamera2Interop::class])
     private fun bindVideo(p: ProcessCameraProvider, selection: CameraSelector): Camera {
         val info = selectedCameraInfo() ?: error("No camera available")
         var failure: Exception? = null
@@ -599,10 +700,19 @@ class MainActivity : ComponentActivity() {
                     .setQualitySelector(QualitySelector.from(plan.quality)).build()
                 val videoBuilder = VideoCapture.Builder(recorder).setTargetRotation(targetRotation)
                 if (!plan.autoFps) videoBuilder.setTargetFrameRate(plan.fps)
+                val prBuilder = videoPreviewBuilder(aspect)
+                if (plan.syncPreviewCadence) prBuilder.setTargetFrameRate(plan.fps)
+                val previewInterop = Camera2Interop.Extender(prBuilder)
+                previewInterop.setSessionCaptureCallback(cadenceCallback(plan, bindGeneration))
+                if (plan.lockHardwareCadence) {
+                    // Same requested cadence for both surfaces and for the Camera2
+                    // repeating request, without altering resolution or exposure mode.
+                    previewInterop.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, plan.fps)
+                    Camera2Interop.Extender(videoBuilder)
+                        .setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, plan.fps)
+                }
                 val useCase = videoBuilder.build()
-                // Preview and encoder have independent resolutions. Never ask the
-                // preview to run at UHD or separately lock its frame rate.
-                val pr = videoPreviewBuilder(aspect).build()
+                val pr = prBuilder.build()
                 val surfaceProvider = preview.surfaceProvider
                 pr.setSurfaceProvider { request ->
                     if (isFullHdPreview(request.resolution)) {
@@ -613,7 +723,7 @@ class MainActivity : ComponentActivity() {
                         request.willNotProvideSurface()
                     }
                 }
-                Log.i("BitCameraVideo", "Trying ${qualityName(plan.quality)} ${plan.fps}, autoFps=${plan.autoFps}, surface=${plan.implementation}")
+                Log.i("BitCameraVideo", "Trying ${qualityName(plan.quality)} ${plan.fps}, autoFps=${plan.autoFps}, syncPreview=${plan.syncPreviewCadence}, lockAE=${plan.lockHardwareCadence}, surface=${plan.implementation}")
                 val bound = p.bindToLifecycle(this, selection, pr, useCase)
                 val actualPreview = pr.resolutionInfo?.resolution
                 if (actualPreview != null && !isFullHdPreview(actualPreview)) error("Preview is below 1080p")
@@ -658,6 +768,9 @@ class MainActivity : ComponentActivity() {
             videoPlans = buildVideoPlans()
             nextVideoPlan = 0
         }
+        sensorFps = null
+        slowSensorWindows = 0
+        cadenceRetried = false
         finderHost.requestLayout()
         binding = true
         shade.animate().cancel(); shade.alpha = .85f
@@ -708,6 +821,7 @@ class MainActivity : ComponentActivity() {
                 shade.animate().alpha(0f).setDuration(200).start()
                 binding = false
                 showNotice("")
+                if (mode == "Video" && activeFps.upper == 60) applyRecordingCadence(camera, activeVideoPlan, "video preview ready")
                 if (mode == "Video" && (activeQuality != wantedQuality() || activeFps.upper != wantedFps())) {
                     toast("Camera limited to ${qualityName(activeQuality)} · ${fpsLabel(activeFps)}")
                 }
@@ -1029,47 +1143,84 @@ class MainActivity : ComponentActivity() {
             recordingStopping = true; it.stop(); updateCaptureUi(); return
         }
         val v = video ?: return
+        val connected = camera ?: return
+        val plan = activeVideoPlan
         val recordingQuality = activeQuality
         val recordingFps = activeFps.upper
         val withAudio = !silent && prefs.getBoolean("audio", true)
         if (withAudio && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2); return
         }
-        try {
-            val values = ContentValues().apply {
-                put(MediaStore.Video.Media.DISPLAY_NAME, "bitCamera_${System.currentTimeMillis()}.mp4")
-                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-                put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/bitCamera")
-            }
-            val out = MediaStoreOutputOptions.Builder(contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI).setContentValues(values).build()
-            val pending = v.output.prepareRecording(this, out)
-            recordingStarting = true; paused = false; recordingHud.text = "00:00"; haptic(); updateCaptureUi()
-            recording = (if (withAudio) pending.withAudioEnabled() else pending).start(ContextCompat.getMainExecutor(this)) { event ->
-                when(event) {
-                    is VideoRecordEvent.Start -> { recordingStarting = false; updateCaptureUi(); startDot() }
-                    is VideoRecordEvent.Pause -> { paused = true; stopDot(); updateCaptureUi() }
-                    is VideoRecordEvent.Resume -> { paused = false; startDot(); updateCaptureUi() }
-                    is VideoRecordEvent.Status -> {
-                        val sec = event.recordingStats.recordedDurationNanos / 1_000_000_000L
-                        recordingHud.text = if (sec >= 3600) String.format(Locale.US, "%d:%02d:%02d", sec/3600, sec/60%60, sec%60)
-                            else String.format(Locale.US, "%02d:%02d", sec / 60, sec % 60)
-                    }
-                    is VideoRecordEvent.Finalize -> {
-                        recording = null; recordingStarting = false; recordingStopping = false; paused = false; stopDot(); updateCaptureUi()
-                        if (!event.hasError()) {
-                            val uri = event.outputResults.outputUri
-                            lastUri(uri)
-                            verifySavedVideo(uri, recordingQuality, recordingFps)
-                        }
-                        else toast("Recording ended with error ${event.error}")
-                    }
-                    else -> {}
+        val startGeneration = ++recordStartGeneration
+        recordingStarting = true
+        paused = false
+        sensorFps = null
+        slowSensorWindows = 0
+        cadenceRetried = false
+        recordingHud.text = "00:00"
+        haptic()
+        updateCaptureUi()
+
+        var launched = false
+        fun begin() {
+            if (launched || startGeneration != recordStartGeneration || !recordingStarting || isDestroyed || isFinishing ||
+                camera !== connected || video !== v || mode != "Video" ||
+                !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) return
+            launched = true
+            try {
+                val values = ContentValues().apply {
+                    put(MediaStore.Video.Media.DISPLAY_NAME, "bitCamera_${System.currentTimeMillis()}.mp4")
+                    put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/bitCamera")
                 }
+                val out = MediaStoreOutputOptions.Builder(contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+                    .setContentValues(values).build()
+                val pending = v.output.prepareRecording(this, out)
+                recording = (if (withAudio) pending.withAudioEnabled() else pending).start(ContextCompat.getMainExecutor(this)) { event ->
+                    when(event) {
+                        is VideoRecordEvent.Start -> {
+                            recordingStarting = false
+                            sensorFps = null
+                            slowSensorWindows = 0
+                            updateCaptureUi(); startDot()
+                            // The recording template may be applied after preview.
+                            // Retain the advertised cadence after the encoder starts.
+                            applyRecordingCadence(connected, plan, "encoder started")
+                        }
+                        is VideoRecordEvent.Pause -> { paused = true; stopDot(); updateCaptureUi() }
+                        is VideoRecordEvent.Resume -> {
+                            paused = false; sensorFps = null; slowSensorWindows = 0
+                            startDot(); updateCaptureUi()
+                            applyRecordingCadence(connected, plan, "recording resumed")
+                        }
+                        is VideoRecordEvent.Status -> {
+                            val sec = event.recordingStats.recordedDurationNanos / 1_000_000_000L
+                            recordingHud.text = if (sec >= 3600) String.format(Locale.US, "%d:%02d:%02d", sec/3600, sec/60%60, sec%60)
+                                else String.format(Locale.US, "%02d:%02d", sec / 60, sec % 60)
+                        }
+                        is VideoRecordEvent.Finalize -> {
+                            recording = null; recordingStarting = false; recordingStopping = false; paused = false
+                            sensorFps = null; slowSensorWindows = 0; stopDot(); updateCaptureUi()
+                            if (!event.hasError()) {
+                                val uri = event.outputResults.outputUri
+                                lastUri(uri)
+                                verifySavedVideo(uri, recordingQuality, recordingFps)
+                            } else toast("Recording ended with error ${event.error}")
+                        }
+                        else -> {}
+                    }
+                }
+            } catch(e: Exception) {
+                recording = null; recordingStarting = false; recordingStopping = false; paused = false
+                sensorFps = null; stopDot(); updateCaptureUi()
+                toast(e.message ?: "Recording unavailable")
             }
-        } catch(e: Exception) {
-            recording = null; recordingStarting = false; recordingStopping = false; paused = false; stopDot(); updateCaptureUi()
-            toast(e.message ?: "Recording unavailable")
         }
+
+        // Usually completes after a couple of camera frames. Do not hang the
+        // record button if the HAL doesn't acknowledge the repeating request.
+        applyRecordingCadence(connected, plan, "before recording", ::begin)
+        handler.postDelayed({ begin() }, 800)
     }
 
     private fun verifySavedVideo(uri: Uri, quality: Quality, targetFps: Int) {
@@ -1102,6 +1253,8 @@ class MainActivity : ComponentActivity() {
                     }
                     val measured = if (count >= 5 && last > first) (count-1) * 1_000_000.0 / (last-first) else null
                     val actual = "${longSide}×${shortSide}" + (measured?.let { " · ~${it.roundToInt()} fps" } ?: "")
+                    val nominal = runCatching { format.getInteger(MediaFormat.KEY_FRAME_RATE) }.getOrNull()
+                    Log.i("BitCameraVideo", "Saved $actual; requested=${targetFps}fps, track metadata=${nominal ?: "unknown"}fps")
                     val resolutionMismatch = when (quality) {
                         Quality.UHD -> longSide < 3840 || shortSide < 2160
                         Quality.FHD -> longSide < 1920 || shortSide < 1080
@@ -1371,7 +1524,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (::shade.isInitialized && provider != null && !activeRecording && (camera == null || shade.alpha > .7f)) {
+        if (::shade.isInitialized && provider != null && !activeRecording && (camera == null || shade.alpha > .7f || mode == "Video")) {
             handler.post { if (!isFinishing && !isDestroyed && !binding && !activeRecording) bind() }
         }
     }
@@ -1379,6 +1532,12 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         val wasBinding = binding
         bindGeneration++
+        recordStartGeneration++
+        if (recordingStarting && recording == null) {
+            recordingStarting = false
+            sensorFps = null
+            updateCaptureUi()
+        }
         if (wasBinding) binding = false
         captureGeneration++; busy = false
         if (::notice.isInitialized) showNotice("")

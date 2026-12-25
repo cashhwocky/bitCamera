@@ -36,7 +36,7 @@ jobs:
           files: bitCamera.apk
           make_latest: true
           body: |
-            Reworked 4K session negotiation with automatic recovery, 1080p-or-higher video preview stream, reduced 60 fps preview overhead, encoded frame timing checks, and a white-backed glass lens adaptive icon. Photo layout and recording controls retained.
+            Improved 1080p60 session negotiation: synchronized preview and encoder frame-rate targets, Camera2 cadence reapplication at encoder start, live sensor FPS and recorded-stream diagnostics. Keeps the 1080p minimum preview and 4K recovery system.
             Video resolutions depend on the device camera; 0.5× is available only where the active camera supports it.
             The APK is built and signature-verified by CI. Hardware compatibility is not yet verified. Temporary signing key: updating may require reinstalling.
 
