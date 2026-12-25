@@ -36,7 +36,7 @@ jobs:
           files: bitCamera.apk
           make_latest: true
           body: |
-            Improved 1080p60 session negotiation: synchronized preview and encoder frame-rate targets, Camera2 cadence reapplication at encoder start, live sensor FPS and recorded-stream diagnostics. Keeps the 1080p minimum preview and 4K recovery system.
+            Dedicated Camera2 recording session for locked 60 fps: fixed 60–60 session parameters, persistent recording surface, explicit 60 fps encoder, full-HD preview, sensor-cadence monitoring and saved-stream checks. If the camera cannot sustain 60 fps, recording stops with a warning instead of silently continuing at 30 fps. Retains the regular 30 fps camera and 4K recovery system.
             Video resolutions depend on the device camera; 0.5× is available only where the active camera supports it.
             The APK is built and signature-verified by CI. Hardware compatibility is not yet verified. Temporary signing key: updating may require reinstalling.
 

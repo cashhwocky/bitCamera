@@ -93,6 +93,10 @@ class MainActivity : ComponentActivity() {
     private var capture: ImageCapture? = null
     private var video: VideoCapture<Recorder>? = null
     private var recording: Recording? = null
+    private var strictSession: Fixed60VideoSession? = null
+    private var strictSurface: SurfaceView? = null
+    private var strictRecording = false
+    private val hasCameraSession get() = camera != null || (strictSession?.isReady == true && !binding)
     private var recordingStarting = false
     private var recordingStopping = false
     private var paused = false
@@ -136,7 +140,7 @@ class MainActivity : ComponentActivity() {
         if (::ruler.isInitialized) ruler.animate().alpha(0f).translationY(dp(8).toFloat()).setDuration(180)
             .withEndAction { ruler.visibility = View.GONE }.start()
     }
-    private val activeRecording get() = recording != null || recordingStarting || recordingStopping
+    private val activeRecording get() = recording != null || strictRecording || recordingStarting || recordingStopping
     private val locked get() = busy || binding || activeRecording
     private fun dp(n: Int) = (n * resources.displayMetrics.density + .5f).toInt()
     private fun bg(color: Int, radius: Int = 20, stroke: Int? = null) = GradientDrawable().apply {
@@ -453,18 +457,18 @@ class MainActivity : ComponentActivity() {
         secondaryControl.text = if (videoMode) if (prefs.getBoolean("audio", true)) "Sound on" else "Muted"
             else arrayOf("Timer off", "2 sec", "5 sec", "10 sec")[prefs.getInt("timer", 0).coerceIn(0, 3)]
         optionControl.contentDescription = if (videoMode) "Video quality, ${optionControl.text}" else "Photo aspect ratio, ${optionControl.text}"
-        flashControl.alpha = if (camera?.cameraInfo?.hasFlashUnit() == false) .4f else 1f
+        flashControl.alpha = if ((strictSession?.hasFlash ?: camera?.cameraInfo?.hasFlashUnit()) == false) .4f else 1f
         listOf(optionControl, secondaryControl, settingsControl).forEach { it.alpha = if (activeRecording) .35f else 1f }
         fpsControl.alpha = 1f
     }
 
     private fun updateFpsIndicator() {
-        val measured = sensorFps.takeIf { recording != null && !paused && !recordingStarting }
+        val measured = sensorFps.takeIf { (recording != null || strictRecording) && !paused && !recordingStarting }
         fpsControl.text = measured?.let { "~${it} fps" } ?: fpsLabel(activeFps)
         fpsControl.contentDescription = measured?.let {
             "Measured camera sensor cadence, approximately ${it} frames per second; saved video is checked separately"
         } ?: "Video frame rate target, ${fpsLabel(activeFps)}"
-        fpsControl.setTextColor(if (measured != null && activeFps.upper == 60 && measured < 54) coral else muted)
+        fpsControl.setTextColor(if (measured != null && activeFps.upper == 60 && measured < 57) coral else muted)
     }
 
     private fun updateModes(animate: Boolean) {
@@ -644,7 +648,7 @@ class MainActivity : ComponentActivity() {
                     Log.i("BitCameraVideo", "Sensor ${measured}fps, requested=$requested, applied=$applied, frameDuration=$frameDuration, recording=${recording != null}")
                     sensorFps = measured
                     if (recording != null && !paused && activeFps.upper == 60) {
-                        slowSensorWindows = if (measured < 54) slowSensorWindows + 1 else 0
+                        slowSensorWindows = if (measured < 57) slowSensorWindows + 1 else 0
                         updateFpsIndicator()
                         if (slowSensorWindows >= 2 && !cadenceRetried && plan.lockHardwareCadence) {
                             cadenceRetried = true
@@ -759,8 +763,122 @@ class MainActivity : ComponentActivity() {
         } catch (_: Exception) { null } finally { bmp.recycle() }
     }
 
+    @androidx.annotation.OptIn(markerClass = [ExperimentalCamera2Interop::class])
+    private fun fixedRateSupported(info: CameraInfo, quality: Quality): Boolean {
+        val size = qualitySize(info, quality) ?: return false
+        val ranges = Camera2CameraInfo.from(info)
+            .getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+        return ranges?.any { it.lower == 60 && it.upper == 60 } == true &&
+            abs(max(size.width, size.height).toFloat() / min(size.width, size.height) - 16f / 9f) < .06f
+    }
+
+    @androidx.annotation.OptIn(markerClass = [ExperimentalCamera2Interop::class])
+    private fun openFixed60(generation: Int) {
+        val quality = wantedQuality()
+        val info = selectedCameraInfo() ?: error("No camera available")
+        activeQuality = quality
+        activeFps = Range(60, 60)
+        videoAspect = 16f / 9f
+        finderHost.requestLayout()
+        updateTop()
+        if (!fixedRateSupported(info, quality)) {
+            binding = false; shade.alpha = 0f
+            showNotice("Fixed 60 fps is unavailable for this lens and resolution. Select 30 fps or another lens.")
+            return
+        }
+        val dimensions = qualitySize(info, quality) ?: error("Recording resolution unavailable")
+        val size = Size(max(dimensions.width, dimensions.height), min(dimensions.width, dimensions.height))
+        val surface = SurfaceView(this).apply { setForceDarkAllowed(false) }
+        val session = Fixed60VideoSession(this, Camera2CameraInfo.from(info).cameraId, size, surface,
+            object : Fixed60VideoSession.Listener {
+                private fun current() = generation == bindGeneration && !isDestroyed && !isFinishing
+                override fun onReady() {
+                    if (!current()) return
+                    val native = strictSession ?: return
+                    binding = false
+                    minZoom = native.zoomRange.lower; maxZoom = native.zoomRange.upper
+                    requestedZoom = requestedZoom.coerceIn(minZoom, maxZoom)
+                    actualZoom = requestedZoom
+                    zoomStrip.rebuild(); setZoom(requestedZoom); applyExposure()
+                    shade.animate().alpha(0f).setDuration(200).start()
+                    showNotice(""); updateCaptureUi()
+                }
+                override fun onError(message: String) {
+                    if (!current()) return
+                    binding = false; shade.alpha = 0f
+                    if (!strictRecording) {
+                        recordingStarting = false; recordingStopping = false
+                        showNotice(message)
+                    }
+                    updateCaptureUi()
+                    toast(message)
+                }
+                override fun onSensorRate(fps: Int) {
+                    if (current()) { sensorFps = fps; updateFpsIndicator() }
+                }
+                override fun onRecordingStarted() {
+                    if (!current()) return
+                    strictRecording = true; recordingStarting = false; paused = false
+                    updateCaptureUi(); startDot()
+                }
+                override fun onPauseChanged(paused: Boolean) {
+                    if (!current()) return
+                    this@MainActivity.paused = paused
+                    if (paused) stopDot() else startDot()
+                    updateCaptureUi()
+                }
+                override fun onElapsed(milliseconds: Long) {
+                    if (!current()) return
+                    val sec = milliseconds / 1000L
+                    recordingHud.text = if (sec >= 3600) String.format(Locale.US, "%d:%02d:%02d", sec/3600, sec/60%60, sec%60)
+                        else String.format(Locale.US, "%02d:%02d", sec/60, sec%60)
+                }
+                override fun onFinished(uri: Uri?, warning: String?) {
+                    if (!isDestroyed && uri != null) {
+                        lastUri(uri)
+                        verifySavedVideo(uri, quality, 60)
+                    }
+                    if (!current()) return
+                    strictRecording = false; recordingStarting = false; recordingStopping = false
+                    paused = false; sensorFps = null
+                    stopDot(); updateCaptureUi()
+                    if (warning != null) {
+                        showNotice(warning)
+                        toast(warning)
+                    }
+                }
+            })
+        strictSession = session
+        strictSurface = surface
+        preview.visibility = View.GONE
+        finder.addView(surface, 0, FrameLayout.LayoutParams(-1, -1))
+        configurePreviewGestures(surface)
+        session.open()
+    }
+
+    private fun removeFixedSurface() {
+        strictSurface?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        strictSurface = null
+        if (::preview.isInitialized) preview.visibility = View.VISIBLE
+    }
+
     private fun bind(recovery: Boolean = false) {
         val p = provider ?: return
+        strictSession?.let { previous ->
+            val closingGeneration = ++bindGeneration
+            binding = true
+            strictSession = null
+            strictRecording = false
+            previous.close {
+                if (closingGeneration == bindGeneration && !isDestroyed && !isFinishing &&
+                    lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+                    binding = false
+                    bind()
+                }
+            }
+            removeFixedSurface()
+            return
+        }
         val generation = ++bindGeneration
         if (!recovery && mode == "Video") {
             previousPreviewLit = if (!binding && preview.previewStreamState.value == PreviewView.StreamState.STREAMING)
@@ -782,6 +900,10 @@ class MainActivity : ComponentActivity() {
             p.unbindAll()
             camera = null; capture = null; video = null; torch = false
             activeVideoPlan = null
+            if (mode == "Video" && wantedFps() == 60) {
+                openFixed60(generation)
+                return
+            }
             val selected = selector()
             val connected = if (mode == "Video") {
                 bindVideo(p, selected)
@@ -898,6 +1020,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun changeFlash() {
+        strictSession?.let { native ->
+            if (!native.hasFlash) { toast("Flash unavailable on this lens"); return }
+            torch = !torch; native.setTorch(torch); updateTop(); haptic(); return
+        }
         val c = camera ?: return
         if (!c.cameraInfo.hasFlashUnit()) { toast("Flash unavailable on this lens"); return }
         if (mode == "Video") {
@@ -930,11 +1056,11 @@ class MainActivity : ComponentActivity() {
             .setSingleChoiceItems(descriptions.toTypedArray(), mapping.indexOfFirst { it.second == wantedQuality() }) { dialog, index ->
                 val (key, quality) = mapping[index]
                 if (quality !in supported) { toast("This camera does not expose ${qualityName(quality)}"); return@setSingleChoiceItems }
-                prefs.edit().putInt("quality", key).apply()
-                if (wantedFps() == 60 && info?.let { frameRateRange(it, quality, 60) } == null) {
-                    prefs.edit().putInt("fps", 30).apply()
-                    toast("60 fps is unavailable at this resolution")
+                if (wantedFps() == 60 && info?.let { fixedRateSupported(it, quality) } != true) {
+                    toast("Fixed 60 fps unavailable at this resolution. Select 30 fps first.")
+                    return@setSingleChoiceItems
                 }
+                prefs.edit().putInt("quality", key).apply()
                 dialog.dismiss(); onChanged(); if (rebind) bind()
             }.setNegativeButton("Cancel", null).show()
     }
@@ -942,8 +1068,8 @@ class MainActivity : ComponentActivity() {
     private fun selectVideoFps(rebind: Boolean = true, onChanged: () -> Unit = {}) {
         val info = selectedCameraInfo()
         val quality = wantedQuality()
-        val supported60 = info?.let { frameRateRange(it, quality, 60) } != null
-        val options = arrayOf("30 fps", if (supported60) "60 fps" else "60 fps (unavailable at ${qualityName(quality)})")
+        val supported60 = info?.let { fixedRateSupported(it, quality) } == true
+        val options = arrayOf("30 fps", if (supported60) "60 fps (locked)" else "60 fps (unavailable at ${qualityName(quality)})")
         AlertDialog.Builder(this).setTitle("Frame rate")
             .setSingleChoiceItems(options, if (wantedFps() == 60) 1 else 0) { dialog, index ->
                 if (index == 1 && !supported60) { toast("This camera cannot record ${qualityName(quality)} at 60 fps"); return@setSingleChoiceItems }
@@ -953,6 +1079,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun applyExposure() {
+        strictSession?.let { native ->
+            val step = native.exposureStep
+            if (step > 0f) native.setExposure((exposure / step).roundToInt())
+            return
+        }
         val c = camera ?: return
         val e = c.cameraInfo.exposureState
         val step = e.exposureCompensationStep.toFloat()
@@ -961,12 +1092,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showExposure() {
-        val info = camera?.cameraInfo?.exposureState ?: return
-        if (!info.isExposureCompensationSupported) { toast("Exposure compensation unavailable"); return }
-        val lower = info.exposureCompensationRange.lower
-        val upper = info.exposureCompensationRange.upper
-        val step = info.exposureCompensationStep.toFloat()
-        if (step <= 0 || upper <= lower) return
+        val native = strictSession
+        val info = camera?.cameraInfo?.exposureState
+        val lower = native?.exposureRange?.lower ?: info?.exposureCompensationRange?.lower ?: return
+        val upper = native?.exposureRange?.upper ?: info?.exposureCompensationRange?.upper ?: return
+        val step = native?.exposureStep ?: info?.exposureCompensationStep?.toFloat() ?: 0f
+        if (step <= 0 || upper <= lower) { toast("Exposure compensation unavailable"); return }
         val pane = column().apply { setPadding(dp(18), dp(10), dp(18), dp(12)) }
         val value = label(String.format(Locale.US, "%+.1f EV", exposure), 20f, accent)
         pane.addView(value)
@@ -989,6 +1120,10 @@ class MainActivity : ComponentActivity() {
         if (maxZoom <= minZoom) 0f else (ln(z.coerceIn(minZoom, maxZoom) / minZoom) / ln(maxZoom / minZoom)).coerceIn(0f, 1f)
     private fun zoomAt(f: Float): Float = minZoom * (maxZoom / minZoom).pow(f.coerceIn(0f, 1f))
     private fun setZoom(z: Float) {
+        strictSession?.let { native ->
+            requestedZoom = z.coerceIn(minZoom, maxZoom); actualZoom = requestedZoom
+            native.setZoom(requestedZoom); updateZoomUi(); return
+        }
         val c = camera ?: return
         requestedZoom = z.coerceIn(minZoom, maxZoom)
         val generation = ++zoomGeneration
@@ -1041,7 +1176,7 @@ class MainActivity : ComponentActivity() {
                 val item = label(zoomText(z), 12f).apply {
                     contentDescription = "Zoom ${zoomText(z)}"
                     setOnClickListener {
-                        if (camera != null) {
+                        if (hasCameraSession) {
                             if (abs(requestedZoom - z) > .03f) { setZoom(z); haptic() }
                             showRuler(); scheduleRulerClose()
                         }
@@ -1068,7 +1203,7 @@ class MainActivity : ComponentActivity() {
         override fun onInterceptTouchEvent(e: MotionEvent): Boolean {
             when(e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> { downX = e.x; downY = e.y; downZoom = requestedZoom; dragging = false }
-                MotionEvent.ACTION_MOVE -> if (camera != null && maxZoom > minZoom && abs(e.x - downX) > slop && abs(e.x - downX) >= abs(e.y - downY)) {
+                MotionEvent.ACTION_MOVE -> if (hasCameraSession && maxZoom > minZoom && abs(e.x - downX) > slop && abs(e.x - downX) >= abs(e.y - downY)) {
                     dragging = true; parent.requestDisallowInterceptTouchEvent(true); showRuler()
                     setZoom(zoomAt(zoomFraction(downZoom) + (e.x - downX) / max(width, dp(160)).toFloat() * .65f)); return true
                 }
@@ -1089,7 +1224,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun configurePreviewGestures() {
+    private fun configurePreviewGestures(touchView: View = preview) {
         var pinch = false
         var touchX = 0f
         var touchY = 0f
@@ -1098,7 +1233,7 @@ class MainActivity : ComponentActivity() {
             override fun onScale(d: ScaleGestureDetector): Boolean { setZoom(requestedZoom * d.scaleFactor); return true }
             override fun onScaleEnd(d: ScaleGestureDetector) { scheduleRulerClose() }
         })
-        preview.setOnTouchListener { _, event ->
+        touchView.setOnTouchListener { _, event ->
             if (event.actionMasked == MotionEvent.ACTION_DOWN) { pinch = false; touchX = event.x; touchY = event.y }
             if (event.pointerCount > 1) pinch = true
             detector.onTouchEvent(event)
@@ -1108,7 +1243,12 @@ class MainActivity : ComponentActivity() {
                 changeMode(modes[next])
             } else if (event.actionMasked == MotionEvent.ACTION_UP && !pinch && abs(event.x - touchX) < dp(12) && abs(event.y - touchY) < dp(12)) {
                 val c = camera
-                if (c != null && !binding) {
+                val native = strictSession
+                if (native != null && !binding && touchView.width > 0 && touchView.height > 0) {
+                    native.focusAt(event.x / touchView.width, event.y / touchView.height)
+                    focus.show(event.x, event.y)
+                    touchView.performClick()
+                } else if (c != null && !binding) {
                     val point = preview.meteringPointFactory.createPoint(event.x, event.y)
                     c.cameraControl.startFocusAndMetering(FocusMeteringAction.Builder(point).build())
                     focus.show(event.x, event.y)
@@ -1139,6 +1279,23 @@ class MainActivity : ComponentActivity() {
 
     private fun record(silent: Boolean = false) {
         if (recordingStopping || recordingStarting || binding || busy) return
+        strictSession?.let { native ->
+            if (strictRecording) {
+                recordingStopping = true
+                native.stopRecording()
+                updateCaptureUi()
+                return
+            }
+            if (!native.isReady) { toast("Fixed 60 fps session unavailable. Change lens or frame rate."); return }
+            val withAudio = !silent && prefs.getBoolean("audio", true)
+            if (withAudio && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2); return
+            }
+            recordingStarting = true; paused = false; sensorFps = null
+            recordingHud.text = "00:00"; showNotice(""); haptic(); updateCaptureUi()
+            native.startRecording(withAudio, targetRotation)
+            return
+        }
         recording?.let {
             recordingStopping = true; it.stop(); updateCaptureUi(); return
         }
@@ -1243,8 +1400,8 @@ class MainActivity : ComponentActivity() {
                     var first = Long.MAX_VALUE
                     var last = Long.MIN_VALUE
                     val times = mutableListOf<Long>()
-                    // Measure encoded sample timestamps, not just the nominal FPS metadata.
-                    while (extractor.sampleTime >= 0 && count < 181) {
+                    // Measure the entire encoded stream, not just its nominal metadata or opening seconds.
+                    while (extractor.sampleTime >= 0) {
                         val time = extractor.sampleTime
                         first = min(first, time); last = max(last, time)
                         times.add(time)
@@ -1261,10 +1418,12 @@ class MainActivity : ComponentActivity() {
                         Quality.HD -> longSide < 1280 || shortSide < 720
                         else -> false
                     }
-                    val fpsMismatch = measured != null && measured < targetFps * .90
+                    val fpsMismatch = measured != null && measured < targetFps * (if (targetFps == 60) .95 else .90)
                     val gaps = times.distinct().sorted().zipWithNext { a, b -> b - a }
                     val cadenceIssues = targetFps == 60 && gaps.size >= 20 && gaps.count { it > 25_000L } > gaps.size * .08
                     when {
+                        targetFps == 60 && measured == null -> "Saved $actual · too short to verify 60 fps"
+                        targetFps == 60 && (fpsMismatch || cadenceIssues) -> "Saved $actual · 60 fps lock not achieved"
                         resolutionMismatch || fpsMismatch -> "Saved $actual (camera limited output)"
                         cadenceIssues -> "Saved $actual (variable frame timing)"
                         else -> "Saved $actual"
@@ -1277,6 +1436,7 @@ class MainActivity : ComponentActivity() {
 
     private fun togglePause() {
         if (recordingStarting || recordingStopping) return
+        strictSession?.let { if (strictRecording) { it.togglePause(); haptic() }; return }
         val r = recording ?: return
         runCatching { if (paused) r.resume() else r.pause(); haptic() }.onFailure { toast("Recording control unavailable") }
     }
@@ -1533,6 +1693,12 @@ class MainActivity : ComponentActivity() {
         val wasBinding = binding
         bindGeneration++
         recordStartGeneration++
+        strictSession?.let { native ->
+            strictSession = null; strictRecording = false
+            native.close(); removeFixedSurface()
+            recordingStarting = false; recordingStopping = false; paused = false
+            sensorFps = null; stopDot(); updateCaptureUi()
+        }
         if (recordingStarting && recording == null) {
             recordingStarting = false
             sensorFps = null
@@ -1546,6 +1712,7 @@ class MainActivity : ComponentActivity() {
     }
     override fun onDestroy() {
         quickPopup?.dismiss(); orientationListener?.disable(); dotAnimation?.cancel()
+        strictSession?.close(); strictSession = null
         recording?.stop(); handler.removeCallbacksAndMessages(null); provider?.unbindAll(); worker.shutdown()
         super.onDestroy()
     }
