@@ -36,7 +36,7 @@ jobs:
           files: bitCamera.apk
           make_latest: true
           body: |
-            Locked 60 fps now uses one continuous full-resolution Camera2 stream and a GPU frame relay to the full-HD preview and direct hardware video encoder. No second HAL output or session reconfiguration when recording starts. Preserves actual sensor timestamps, independent AAC microphone audio, fixed 60–60 capture requests and cadence verification. On ROMs with incomplete codec capabilities, attempts default AVC/HEVC and reported codecs without rejecting them solely on advertised hardware, surface or size/rate flags. If the camera cannot sustain 60 fps, recording stops with a warning instead of silently continuing at 30 fps. Retains the regular 30 fps camera and 4K recovery system.
+            Fixes recorded-video geometry by encoding physically upright 1080×1920 portrait (or upright landscape) with no rotation metadata and validating the EGL target size. Tries stock Tensor G2 hardware AVC/HEVC components by name. When automatic exposure ignores 60 fps and sensor manual controls are available, attempts a 16.67ms sensor frame duration with adaptive metering. Reports camera, relay, stream timing and selected codec on sustained rate failure. Keeps full-HD preview and single-stream original timestamps. If the camera cannot sustain 60 fps, recording stops with a warning instead of silently continuing at 30 fps. Retains the regular 30 fps camera and 4K recovery system.
             Video resolutions depend on the device camera; 0.5× is available only where the active camera supports it.
             The APK is built and signature-verified by CI. Hardware compatibility is not yet verified. Temporary signing key: updating may require reinstalling.
 

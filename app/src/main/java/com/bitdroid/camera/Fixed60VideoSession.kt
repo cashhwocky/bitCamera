@@ -4,6 +4,8 @@ import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Rect
+import android.graphics.Bitmap
+import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -29,6 +31,7 @@ import android.util.Size
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.PixelCopy
 import java.io.File
 import java.util.concurrent.Executor
 import kotlin.math.*
@@ -98,6 +101,22 @@ internal class Fixed60VideoSession(
     private var lastFrameWallTime = 0L
     val isReady: Boolean get() = ready && !closing
     private var slowWindows = 0
+    private var sensorRate = 0
+    private var relayRate = 0
+    private var previewSlowWindows = 0
+    private var manualAttempted = false
+    private var manualActive = false
+    private var manualSince = 0L
+    private var manualExposureNs = 0L
+    private var manualIso = 0
+    private var lastAeExposure = 0L
+    private var lastAeIso = 0
+    private var lastFrameDuration = 0L
+    private var luminanceTarget = .44
+    private var firstMetering = true
+    private var meteringInFlight = false
+    private var lastMeteringAt = 0L
+    private val framePeriodNs = 16_666_667L
     private var startedAt = 0L
     private var activeSince = 0L
     private var elapsedBeforePause = 0L
@@ -109,6 +128,16 @@ internal class Fixed60VideoSession(
     val exposureStep: Float get() = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0f
     private val sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
     private val front = characteristics.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+    private val manualSupported = characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+        ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) == true &&
+        characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES)?.contains(CaptureRequest.CONTROL_AE_MODE_OFF) == true
+    private val exposureTimes = characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+    private val isoRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+    private val inputSize = if (recordSize.width >= 1920 && recordSize.height >= 1080) recordSize else PREVIEW_SIZE
+    private val minStreamNs = runCatching {
+        characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            ?.getOutputMinFrameDuration(SurfaceTexture::class.java, inputSize) ?: 0L
+    }.getOrDefault(0L)
     private val fixedRateAdvertised = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.any {
         it.lower == 60 && it.upper == 60
     } == true
@@ -121,8 +150,7 @@ internal class Fixed60VideoSession(
             worker.post {
                 if (!closing && !opening && device == null && surface.isValid) {
                     opening = true
-                    val inputSize = if (recordSize.width >= 1920 && recordSize.height >= 1080) recordSize else PREVIEW_SIZE
-                    val bridge = FrameRelay60(surface, width, height, inputSize, recordSize, sensorOrientation, front,
+                    val bridge = FrameRelay60(surface, width, height, inputSize, sensorOrientation, front,
                         onReady = { cameraInput ->
                             worker.post {
                                 if (!closing) {
@@ -141,9 +169,15 @@ internal class Fixed60VideoSession(
                         },
                         onEncodedRate = { fps ->
                             worker.post {
-                                if (recording && !paused && !finishing && SystemClock.elapsedRealtime() - startedAt > 1000) {
+                                relayRate = fps
+                                if (recording && !paused && !finishing && SystemClock.elapsedRealtime() - startedAt > 1000 &&
+                                    SystemClock.elapsedRealtime() - manualSince > 2500) {
                                     relaySlowWindows = if (fps < 57) relaySlowWindows + 1 else 0
-                                    if (relaySlowWindows >= 2) finishRecording("60 fps relay dropped to ${fps} fps. Partial video saved.")
+                                    // Give fixed sensor-duration recovery a chance first
+                                    // when actual camera cadence is also low.
+                                    if (relaySlowWindows >= 3 && (sensorRate >= 57 || manualAttempted || !manualSupported)) {
+                                        finishRecording(cadenceMessage("60 fps encoder relay dropped"))
+                                    }
                                 }
                             }
                         })
@@ -158,6 +192,7 @@ internal class Fixed60VideoSession(
     }
 
     fun open() {
+        Log.i(TAG, "Fixed60 camera=$cameraId stream=$inputSize minFrameNs=$minStreamNs manualSensor=$manualSupported")
         if (!fixedRateAdvertised) {
             notifyError("This lens does not advertise fixed 60 fps. Select 30 fps explicitly.")
             close()
@@ -177,7 +212,7 @@ internal class Fixed60VideoSession(
         }
     }
 
-    private fun prepareRealRecorder(sound: Boolean, rotation: Int, uri: Uri) {
+    private fun prepareRealRecorder(sound: Boolean, size: Size, uri: Uri) {
         var muxer: MediaMuxer? = null
         try {
             // Prefer a seekable MediaStore FD. A cache file avoids vendor
@@ -194,7 +229,7 @@ internal class Fixed60VideoSession(
                 muxer = MediaMuxer(file.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             }
             val output = muxer ?: error("MP4 muxer unavailable")
-            val direct = Direct60Recorder.prepare(recordSize, sound, orientationHint(rotation), output) { warning ->
+            val direct = Direct60Recorder.prepare(size, sound, 0, output) { warning ->
                 worker.post { if (recorder != null) finishRecording(warning) }
             }
             recorder = direct
@@ -267,6 +302,7 @@ internal class Fixed60VideoSession(
                 set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, LOCKED_FPS)
                 set(CaptureRequest.CONTROL_CAPTURE_INTENT, CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD)
                 if (hasVideoStabilizationOff()) set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+                fastProcessing(this)
             }.build()
             config.setSessionParameters(sessionParams)
             cam.createCaptureSession(config)
@@ -283,6 +319,109 @@ internal class Fixed60VideoSession(
         characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
             ?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF) == true
 
+    private fun fastProcessing(builder: CaptureRequest.Builder) {
+        // Avoid vendor high-quality processing paths that can constrain frame rate.
+        fun mode(key: CaptureRequest.Key<Int>, choices: CameraCharacteristics.Key<IntArray>, fast: Int) {
+            if (characteristics.get(choices)?.contains(fast) == true &&
+                characteristics.availableCaptureRequestKeys.contains(key)) builder.set(key, fast)
+        }
+        mode(CaptureRequest.NOISE_REDUCTION_MODE, CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+        mode(CaptureRequest.EDGE_MODE, CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES, CaptureRequest.EDGE_MODE_FAST)
+        mode(CaptureRequest.HOT_PIXEL_MODE, CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES, CaptureRequest.HOT_PIXEL_MODE_FAST)
+        mode(CaptureRequest.SHADING_MODE, CameraCharacteristics.SHADING_AVAILABLE_MODES, CaptureRequest.SHADING_MODE_FAST)
+        mode(CaptureRequest.TONEMAP_MODE, CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES, CaptureRequest.TONEMAP_MODE_FAST)
+        mode(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_FAST)
+    }
+
+    private fun cadenceMessage(prefix: String): String {
+        val frameMs = if (lastFrameDuration > 0) String.format(java.util.Locale.US,"%.1fms",lastFrameDuration / 1_000_000.0) else "unknown"
+        val codec = recorder?.codecName ?: "not recording"
+        val minMs = if (minStreamNs > 0) String.format(java.util.Locale.US,"%.1fms",minStreamNs / 1_000_000.0) else "unknown"
+        val details = "Camera ${sensorRate}fps, relay ${relayRate}fps, sensor $frameMs, stream min $minMs, codec $codec, ${if (manualActive) "manual 60" else "AE 60"}."
+        Log.w(TAG, "$prefix. $details")
+        return "$prefix. $details Partial video saved."
+    }
+
+    private fun tryManualCadence(): Boolean {
+        if (manualAttempted || !manualSupported) return false
+        val exp = exposureTimes ?: return false
+        val iso = isoRange ?: return false
+        manualAttempted = true
+        // When the result duration is already 16.7ms, missing output frames
+        // are more likely to be pipeline backpressure than slow exposure.
+        if (lastFrameDuration in 1L..18_000_000L) {
+            Log.w(TAG, "Sensor reports a 60fps duration; manual exposure cannot fix downstream backpressure")
+            return false
+        }
+        val upper = min(exp.upper, 15_500_000L)
+        if (exp.lower > upper) return false
+        val previousExposure = lastAeExposure.takeIf { it > 0 } ?: 10_000_000L
+        val previousIso = lastAeIso.takeIf { it > 0 } ?: iso.lower
+        manualExposureNs = previousExposure.coerceIn(exp.lower, upper)
+        manualIso = (previousIso.toDouble() * previousExposure / manualExposureNs).roundToInt().coerceIn(iso.lower,iso.upper)
+        manualActive = true
+        manualSince = SystemClock.elapsedRealtime()
+        firstMetering = true
+        slowWindows = 0; relaySlowWindows = 0; previewSlowWindows = 0
+        rateFirst = 0L; rateLast = 0L; rateFrames = 0
+        return try {
+            submitRepeating()
+            Log.i(TAG,"AE ignored 60fps; explicitly requested SENSOR_FRAME_DURATION=$framePeriodNs, exposure=$manualExposureNs ISO=$manualIso")
+            true
+        } catch (e: Exception) {
+            manualActive = false
+            Log.w(TAG,"Fixed sensor duration rejected",e)
+            runCatching { submitRepeating() }
+            false
+        }
+    }
+
+    // Meter a tiny copy of the already-rendered preview asynchronously, not a
+    // second Camera2 stream, so manual 60fps exposure can follow scene changes.
+    private fun meterManualExposure() {
+        val now = SystemClock.elapsedRealtime()
+        if (!manualActive || meteringInFlight || now - lastMeteringAt < 500L || closing || !view.holder.surface.isValid) return
+        lastMeteringAt = now
+        val bitmap = Bitmap.createBitmap(24,24,Bitmap.Config.ARGB_8888)
+        meteringInFlight = true
+        try {
+            PixelCopy.request(view,bitmap,{ result ->
+                meteringInFlight = false
+                try {
+                    if (result != PixelCopy.SUCCESS || !manualActive || closing) return@request
+                    val pixels = IntArray(24*24)
+                    bitmap.getPixels(pixels,0,24,0,0,24,24)
+                    var sum = 0.0
+                    for (pixel in pixels) {
+                        sum += (((pixel shr 16) and 255) * .2126 + ((pixel shr 8) and 255) * .7152 + (pixel and 255) * .0722) / 255.0
+                    }
+                    val mean = (sum/pixels.size).coerceAtLeast(.035)
+                    if (firstMetering) {
+                        luminanceTarget = mean.coerceIn(.36,.55)
+                        firstMetering = false
+                    }
+                    val target = (luminanceTarget * 2.0.pow(exposure * exposureStep / 2.0)).coerceIn(.20,.78)
+                    if (abs(mean - target) < .035) return@request
+                    val exp = exposureTimes ?: return@request
+                    val iso = isoRange ?: return@request
+                    val factor = (target/mean).pow(1.45).coerceIn(.68,1.48)
+                    val previousProduct = manualExposureNs.toDouble() * manualIso
+                    val product = previousProduct * factor
+                    val upper = min(exp.upper,15_500_000L)
+                    val shutter = (product / manualIso).roundToLong().coerceIn(exp.lower,upper)
+                    val sensitivity = (product / shutter).roundToInt().coerceIn(iso.lower,iso.upper)
+                    if (abs(shutter - manualExposureNs) > 100_000L || abs(sensitivity - manualIso) >= 5) {
+                        manualExposureNs = shutter; manualIso = sensitivity
+                        runCatching { submitRepeating() }.onFailure { Log.w(TAG,"Manual meter request rejected",it) }
+                    }
+                } finally { bitmap.recycle() }
+            },worker)
+        } catch (e: Exception) {
+            bitmap.recycle(); meteringInFlight = false
+            Log.w(TAG,"Manual exposure preview metering unavailable",e)
+        }
+    }
+
     private fun request(triggerFocus: Boolean = false): CaptureRequest {
         val cam = device ?: error("Camera closed")
         return cam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
@@ -290,7 +429,13 @@ internal class Fixed60VideoSession(
             set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
             set(CaptureRequest.CONTROL_CAPTURE_INTENT, CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD)
             set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, LOCKED_FPS)
-            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            if (manualActive) {
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                set(CaptureRequest.SENSOR_FRAME_DURATION, framePeriodNs)
+                set(CaptureRequest.SENSOR_EXPOSURE_TIME, manualExposureNs)
+                set(CaptureRequest.SENSOR_SENSITIVITY, manualIso)
+            } else set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            fastProcessing(this)
             // Disable electronic video stabilization in strict 60 mode because
             // vendor EIS modes can impose a 30fps stream limit. Do not disable OIS.
             if (hasVideoStabilizationOff()) set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
@@ -301,7 +446,7 @@ internal class Fixed60VideoSession(
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
             }
             if (hasFlash) set(CaptureRequest.FLASH_MODE, if (torch) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
-            if (exposureRange.lower != exposureRange.upper) set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, exposure.coerceIn(exposureRange.lower, exposureRange.upper))
+            if (!manualActive && exposureRange.lower != exposureRange.upper) set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, exposure.coerceIn(exposureRange.lower, exposureRange.upper))
             if (nativeZoomRange != null) {
                 set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom.coerceIn(nativeZoomRange.lower, nativeZoomRange.upper))
             } else {
@@ -333,6 +478,11 @@ internal class Fixed60VideoSession(
         override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
             if (session !== this@Fixed60VideoSession.session || closing) return
             val time = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+            lastFrameDuration = result.get(CaptureResult.SENSOR_FRAME_DURATION) ?: lastFrameDuration
+            if (!manualActive) {
+                lastAeExposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: lastAeExposure
+                lastAeIso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: lastAeIso
+            } else meterManualExposure()
             if (time <= rateLast) return
             lastFrameWallTime = SystemClock.elapsedRealtime()
             if (!ready && !closing) {
@@ -348,15 +498,18 @@ internal class Fixed60VideoSession(
             val fps = ((rateFrames - 1) * 1_000_000_000.0 / elapsed).roundToInt()
             rateFirst = time
             rateFrames = 1
+            sensorRate = fps
             val actual = result.get(CaptureResult.CONTROL_AE_TARGET_FPS_RANGE)
-            Log.i(TAG, "Fixed60 sensor=${fps}fps requested=${request.get(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE)} applied=$actual recording=$recording")
+            Log.i(TAG, "Fixed60 sensor=${fps}fps frameDuration=$lastFrameDuration exposure=$lastAeExposure ISO=$lastAeIso requested=${request.get(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE)} applied=$actual recording=$recording")
             main.post { if (!closing) listener.onSensorRate(fps) }
-            if (recording && !paused && !finishing && SystemClock.elapsedRealtime() - startedAt > 1000) {
+            if (!recording) {
+                previewSlowWindows = if (fps < 57) previewSlowWindows + 1 else 0
+                if (previewSlowWindows >= 2 && !manualAttempted && manualSupported) tryManualCadence()
+            } else if (!paused && !finishing && SystemClock.elapsedRealtime() - startedAt > 1000 &&
+                SystemClock.elapsedRealtime() - manualSince > 2500) {
                 slowWindows = if (fps < 57) slowWindows + 1 else 0
                 if (slowWindows >= 2) {
-                    // Never silently continue a sustained 30 fps capture as locked
-                    // 60. Keep the valid partial clip and explicitly report it.
-                    worker.post { finishRecording("Fixed 60 fps lost; sensor dropped to ${fps} fps. Partial video saved.") }
+                    if (!tryManualCadence()) worker.post { if (recording && !finishing) finishRecording(cadenceMessage("Fixed 60 fps sensor limit")) }
                 }
             }
         }
@@ -428,11 +581,13 @@ internal class Fixed60VideoSession(
                 outputUri = uri
                 // Keep camera session and its one output untouched. Attach only
                 // the encoder's EGL destination to the already-running relay.
-                prepareRealRecorder(sound, rotation, uri)
+                val degrees = orientationHint(rotation)
+                val outputSize = if (degrees % 180 == 90) Size(recordSize.height, recordSize.width) else recordSize
+                prepareRealRecorder(sound, outputSize, uri)
                 val direct = recorder ?: error("Hardware encoder unavailable")
                 direct.start()
                 captureStarted = true
-                bridge.attachEncoder(direct.surface) { error ->
+                bridge.attachEncoder(direct.surface, outputSize, degrees) { error ->
                     worker.post attached@{
                         if (closing || recorder !== direct) return@attached
                         if (error != null) {
@@ -440,7 +595,7 @@ internal class Fixed60VideoSession(
                         } else {
                             recording = true
                             paused = false
-                            slowWindows = 0; relaySlowWindows = 0
+                            slowWindows = 0; relaySlowWindows = 0; relayRate = 0
                             rateFirst = 0L; rateLast = 0L; rateFrames = 0
                             startedAt = SystemClock.elapsedRealtime()
                             lastFrameWallTime = startedAt

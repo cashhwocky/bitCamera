@@ -28,6 +28,7 @@ import kotlin.math.min
 internal class Direct60Recorder private constructor(
     private val video: MediaCodec,
     val surface: Surface,
+    val codecName: String,
     private val audio: AudioInput?,
     private val muxer: MediaMuxer,
     private val onError: (String) -> Unit
@@ -41,8 +42,8 @@ internal class Direct60Recorder private constructor(
 
         fun prepare(size: Size, sound: Boolean, orientation: Int, muxer: MediaMuxer, onError: (String) -> Unit): Direct60Recorder {
             val wantedBitrate = when {
-                size.width >= 3840 -> 48_000_000
-                size.width >= 1920 -> 18_000_000
+                max(size.width,size.height) >= 3840 -> 48_000_000
+                max(size.width,size.height) >= 1920 -> 18_000_000
                 else -> 9_000_000
             }
             val candidates = mutableListOf<Candidate>()
@@ -78,6 +79,12 @@ internal class Direct60Recorder private constructor(
             // its actual output sustains the requested cadence.
             candidates.add(Candidate(null, MediaFormat.MIMETYPE_VIDEO_AVC, wantedBitrate, 90))
             candidates.add(Candidate(null, MediaFormat.MIMETYPE_VIDEO_HEVC, wantedBitrate, 85))
+            // Pixel 7 / 7 Pro Tensor G2 stock vendor codec names from
+            // AOSP device/google/gs201/media_codecs_aosp_c2.xml.
+            // An OEM port may omit vendor components from its codec list.
+            candidates.removeAll { it.name == "c2.exynos.h264.encoder" || it.name == "c2.exynos.hevc.encoder" }
+            candidates.add(Candidate("c2.exynos.h264.encoder", MediaFormat.MIMETYPE_VIDEO_AVC, wantedBitrate, 1000))
+            candidates.add(Candidate("c2.exynos.hevc.encoder", MediaFormat.MIMETYPE_VIDEO_HEVC, wantedBitrate, 990))
             candidates.sortByDescending { it.score }
             Log.i(TAG, "Trying ${candidates.size} codecs at ${size.width}x${size.height}@60: ${candidates.map { it.name ?: "default ${it.mime}" }}")
             var lastError: Exception? = null
@@ -94,6 +101,11 @@ internal class Direct60Recorder private constructor(
                             if (advanced) {
                                 setFloat(MediaFormat.KEY_OPERATING_RATE, FPS.toFloat())
                                 setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                                if (candidate.mime == MediaFormat.MIMETYPE_VIDEO_AVC) {
+                                    setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
+                                    setInteger(MediaFormat.KEY_LEVEL, if (max(size.width,size.height) >= 3840)
+                                        MediaCodecInfo.CodecProfileLevel.AVCLevel52 else MediaCodecInfo.CodecProfileLevel.AVCLevel42)
+                                }
                             }
                         }
                         val encoder = if (candidate.name != null) MediaCodec.createByCodecName(candidate.name)
@@ -112,7 +124,7 @@ internal class Direct60Recorder private constructor(
                             val audio = if (sound) AudioInput.prepare() else null
                             try {
                                 muxer.setOrientationHint(orientation)
-                                return Direct60Recorder(encoder, target, audio, muxer, onError)
+                                return Direct60Recorder(encoder, target, encoder.name, audio, muxer, onError)
                             } catch (e: Exception) {
                                 audio?.release()
                                 throw e

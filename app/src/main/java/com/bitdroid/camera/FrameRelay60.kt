@@ -32,7 +32,6 @@ internal class FrameRelay60(
     private val previewWidth: Int,
     private val previewHeight: Int,
     private val cameraSize: Size,
-    private val encodeSize: Size,
     private val sensorOrientation: Int,
     private val front: Boolean,
     private val onReady: (Surface) -> Unit,
@@ -55,7 +54,9 @@ internal class FrameRelay60(
     private var textureMatrixLoc = -1
     private var vertexMatrixLoc = -1
     private val textureMatrix = FloatArray(16)
-    private val identity = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
+    private val encoderMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
+    private var encoderWidth = 0
+    private var encoderHeight = 0
     private val previewMatrix = FloatArray(16).apply {
         Matrix.setIdentityM(this, 0)
         if (front) Matrix.scaleM(this, 0, -1f, 1f, 1f)
@@ -174,6 +175,8 @@ internal class FrameRelay60(
     private fun draw(target: EGLSurface, width: Int, height: Int, matrix: FloatArray, timestamp: Long?) {
         makeCurrent(target)
         GLES20.glViewport(0,0,width,height)
+        GLES20.glClearColor(0f,0f,0f,1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         GLES20.glUseProgram(program)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES,textureId)
@@ -203,7 +206,7 @@ internal class FrameRelay60(
             if (encode) {
                 // Encoder gets first access to every new camera frame. Never
                 // duplicate old frames to simulate 60 fps.
-                draw(encoderEgl,encodeSize.width,encodeSize.height,identity,stamp)
+                draw(encoderEgl,encoderWidth,encoderHeight,encoderMatrix,stamp)
                 if (!wasEncoding) { rateStart = stamp; rateCount = 0 }
                 rateCount++
                 val elapsed = stamp - rateStart
@@ -217,13 +220,30 @@ internal class FrameRelay60(
         } catch (e: Exception) { fail("Camera GL frame relay failed: ${e.message}") }
     }
 
-    fun attachEncoder(surface: Surface, result: (String?) -> Unit) {
+    fun attachEncoder(surface: Surface, outputSize: Size, rotationDegrees: Int, result: (String?) -> Unit) {
         worker.post {
             if (closed) { result("GL relay closed"); return@post }
             try {
                 detachInternal()
                 encoderEgl = window(surface)
                 makeCurrent(encoderEgl)
+                val w = IntArray(1); val h = IntArray(1)
+                check(EGL14.eglQuerySurface(display,encoderEgl,EGL14.EGL_WIDTH,w,0) &&
+                    EGL14.eglQuerySurface(display,encoderEgl,EGL14.EGL_HEIGHT,h,0)) { "Cannot query encoder surface size" }
+                check(w[0] > 0 && h[0] > 0 && kotlin.math.abs(w[0] - outputSize.width) <= 16 &&
+                    kotlin.math.abs(h[0] - outputSize.height) <= 16) {
+                    "Encoder surface geometry ${w[0]}×${h[0]} did not match ${outputSize.width}×${outputSize.height}"
+                }
+                encoderWidth = w[0]; encoderHeight = h[0]
+                // Bake the rotation into pixels. Match the working portrait
+                // preview transform for rear camera; keep selfies unmirrored.
+                Matrix.setIdentityM(encoderMatrix,0)
+                // Accommodate small codec alignment padding without stretching.
+                val intendedAspect = outputSize.width.toFloat()/outputSize.height
+                val realAspect = encoderWidth.toFloat()/encoderHeight
+                if (realAspect > intendedAspect) Matrix.scaleM(encoderMatrix,0,intendedAspect/realAspect,1f,1f)
+                else if (realAspect < intendedAspect) Matrix.scaleM(encoderMatrix,0,1f,realAspect/intendedAspect,1f)
+                Matrix.rotateM(encoderMatrix,0,-rotationDegrees.toFloat(),0f,0f,1f)
                 EGL14.eglSwapInterval(display,0)
                 makeCurrent(previewEgl)
                 wasEncoding = false

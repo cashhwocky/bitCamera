@@ -463,10 +463,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun updateFpsIndicator() {
-        val measured = sensorFps.takeIf { (recording != null || strictRecording) && !paused && !recordingStarting }
+        val measured = sensorFps.takeIf { ((strictSession != null && !binding) || recording != null || strictRecording) && !paused && !recordingStarting }
         fpsControl.text = measured?.let { "~${it} fps" } ?: fpsLabel(activeFps)
         fpsControl.contentDescription = measured?.let {
-            "Measured camera sensor cadence, approximately ${it} frames per second; saved video is checked separately"
+            "Measured camera sensor cadence, approximately ${it} frames per second; selected target is ${activeFps.upper} fps; saved video is checked separately"
         } ?: "Video frame rate target, ${fpsLabel(activeFps)}"
         fpsControl.setTextColor(if (measured != null && activeFps.upper == 60 && measured < 57) coral else muted)
     }
